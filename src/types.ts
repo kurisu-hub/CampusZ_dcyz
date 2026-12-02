@@ -1,0 +1,37 @@
+import * as THREE from 'three';
+
+export type GameMode = 'day' | 'night';
+
+export interface ColliderBox {
+  id: string;
+  box: THREE.Box3;
+}
+
+export interface MemoryPointData {
+  id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  position: { x: number; y: number; z: number };
+  radius: number;
+}
+
+export interface CampusBuildResult {
+  campusGroup: THREE.Group;
+  colliders: ColliderBox[];
+  environmentMeshes: THREE.Object3D[];
+  usedCustomModel: boolean;
+  warning?: string;
+}
+
+export interface HudSnapshot {
+  mode: GameMode;
+  isPaused: boolean;
+  isGameOver: boolean;
+  health: number;
+  maxHealth: number;
+  kills: number;
+  activeZombies: number;
+  flashlightOn: boolean;
+  activeMemory: MemoryPointData | null;
+}
