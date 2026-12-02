@@ -4,12 +4,39 @@ import type { GameMode, MemoryPointData } from '../types';
 interface MemoryMarkerVisual {
   data: MemoryPointData;
   group: THREE.Group;
-  ring: THREE.Mesh;
-  beacon: THREE.Mesh;
+  crystal: THREE.Mesh;
+  ringMesh: THREE.Mesh;
+  ringMat: THREE.ShaderMaterial;
 }
 
+const HALO_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const HALO_FRAG = /* glsl */ `
+  precision highp float;
+  varying vec2 vUv;
+  uniform float uTime;
+  uniform vec3 uColor;
+  void main() {
+    vec2 p = vUv - 0.5;
+    float r = length(p) * 2.0;
+    // 细窄柔和地面能量光环 + 脉动内圈
+    float outerRing = exp(-pow((r - 0.86) * 11.0, 2.0));
+    float innerPulse = exp(-pow((r - fract(uTime * 0.45) * 0.85) * 9.0, 2.0)) * (1.0 - r);
+    float alpha = (outerRing * 0.65 + innerPulse * 0.35) * smoothstep(1.0, 0.92, r);
+    gl_FragColor = vec4(uColor, alpha * 0.85);
+  }
+`;
+
 /**
- * 管理白天模式下的校园回忆打卡点光柱标识及玩家靠近触发检测
+ * 白天模式校园回忆打卡点地标：
+ * - 地面采用柔和脉冲光环（代替生硬粗圆环和遮挡视野的不透明大柱子）
+ * - 悬空旋转半透明金色菱形路标晶体，精致不突兀
  */
 export class MemoryPoints {
   private readonly root = new THREE.Group();
@@ -19,37 +46,45 @@ export class MemoryPoints {
   constructor(scene: THREE.Scene, points: MemoryPointData[]) {
     this.root.name = 'MemoryPointsRoot';
 
-    const ringGeo = new THREE.TorusGeometry(1.1, 0.08, 12, 32);
-    const beaconGeo = new THREE.CylinderGeometry(0.18, 0.65, 3.6, 16, 1, true);
+    const ringGeo = new THREE.PlaneGeometry(3.4, 3.4);
+    ringGeo.rotateX(-Math.PI / 2);
+    const crystalGeo = new THREE.OctahedronGeometry(0.28, 0);
 
     for (const point of points) {
       const group = new THREE.Group();
       group.position.set(point.position.x, point.position.y, point.position.z);
 
-      const ringMat = new THREE.MeshStandardMaterial({
-        color: 0xffc857,
-        emissive: 0xffa62b,
-        emissiveIntensity: 0.75,
-        roughness: 0.3,
-      });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.25;
-      group.add(ring);
-
-      const beaconMat = new THREE.MeshBasicMaterial({
-        color: 0xffe082,
+      const ringMat = new THREE.ShaderMaterial({
+        vertexShader: HALO_VERT,
+        fragmentShader: HALO_FRAG,
         transparent: true,
-        opacity: 0.24,
-        side: THREE.DoubleSide,
         depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        uniforms: {
+          uTime: { value: Math.random() * 2.0 },
+          uColor: { value: new THREE.Color(0xffcf6e) },
+        },
       });
-      const beacon = new THREE.Mesh(beaconGeo, beaconMat);
-      beacon.position.y = 1.8;
-      group.add(beacon);
+      const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+      ringMesh.position.y = 0.16;
+      group.add(ringMesh);
+
+      const crystalMat = new THREE.MeshStandardMaterial({
+        color: 0xffd166,
+        emissive: 0xffa62b,
+        emissiveIntensity: 1.35,
+        roughness: 0.18,
+        metalness: 0.75,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const crystal = new THREE.Mesh(crystalGeo, crystalMat);
+      crystal.position.y = 1.65;
+      crystal.scale.set(0.8, 1.35, 0.8);
+      group.add(crystal);
 
       this.root.add(group);
-      this.markers.push({ data: point, group, ring, beacon });
+      this.markers.push({ data: point, group, crystal, ringMesh, ringMat });
     }
 
     scene.add(this.root);
@@ -75,9 +110,9 @@ export class MemoryPoints {
 
     for (let i = 0; i < this.markers.length; i++) {
       const m = this.markers[i];
-      // 柔和的上下浮动与旋转动画
-      m.ring.position.y = 0.28 + Math.sin(this.elapsed * 2.2 + i) * 0.14;
-      m.beacon.rotation.y += delta * 0.8;
+      m.crystal.position.y = 1.65 + Math.sin(this.elapsed * 2.1 + i) * 0.14;
+      m.crystal.rotation.y += delta * 1.1;
+      m.ringMat.uniforms.uTime.value = this.elapsed + i * 0.4;
 
       const dx = playerPos.x - m.data.position.x;
       const dz = playerPos.z - m.data.position.z;

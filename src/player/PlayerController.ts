@@ -32,9 +32,10 @@ export class PlayerController {
   public health: number = PLAYER_CONFIG.MAX_HEALTH;
   public readonly maxHealth: number = PLAYER_CONFIG.MAX_HEALTH;
 
-  // 黑夜手电筒与近身补光
+  // 黑夜手电筒、体积光束与近身补光
   private readonly flashlight: THREE.SpotLight;
   private readonly flashlightTarget: THREE.Object3D;
+  private readonly flashlightBeamCone: THREE.Mesh;
   private readonly nightNearLight: THREE.PointLight;
   private flashlightDesiredOn = true;
   private currentMode: GameMode = 'day';
@@ -49,6 +50,18 @@ export class PlayerController {
 
   private readonly onKeyDownHandler: (e: KeyboardEvent) => void;
   private readonly onKeyUpHandler: (e: KeyboardEvent) => void;
+  private readonly onPointerLockErrorHandler: () => void;
+  private readonly onMouseMoveFallbackHandler: (e: MouseEvent) => void;
+  private readonly onMouseDownFallbackHandler: (e: MouseEvent) => void;
+  private readonly onMouseUpFallbackHandler: () => void;
+  private readonly domElement: HTMLElement;
+
+  // 当浏览器/内嵌网页禁用 Pointer Lock 时，自动启用平滑拖拽视角降级模式
+  private fallbackActive = false;
+  private isDraggingView = false;
+  private lastMouseX = 0;
+  private lastMouseY = 0;
+  private readonly fallbackEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   constructor(
     camera: THREE.PerspectiveCamera,
@@ -56,36 +69,115 @@ export class PlayerController {
     callbacks: PlayerCallbacks
   ) {
     this.camera = camera;
+    this.domElement = domElement;
     this.callbacks = callbacks;
     this.controls = new PointerLockControls(camera, domElement);
 
     this.controls.addEventListener('lock', () => {
+      this.fallbackActive = false;
       this.callbacks.onLock();
     });
 
     this.controls.addEventListener('unlock', () => {
       // 解锁时清空按键状态，防止恢复时角色自动漂移
       this.keys.clear();
+      this.fallbackActive = false;
       this.callbacks.onUnlock();
     });
 
-    // 手电筒挂载到相机，始终跟随第一人称视角照射
-    this.flashlight = new THREE.SpotLight(0xfff4d6, 95, 52, Math.PI / 5.2, 0.42, 1.35);
-    this.flashlight.position.set(0.22, -0.18, -0.15);
+    this.onPointerLockErrorHandler = () => {
+      this.activateFallbackLook();
+    };
+    document.addEventListener('pointerlockerror', this.onPointerLockErrorHandler);
+
+    this.onMouseDownFallbackHandler = (e: MouseEvent) => {
+      if (!this.fallbackActive || e.button !== 0) return;
+      this.isDraggingView = true;
+      this.lastMouseX = e.clientX;
+      this.lastMouseY = e.clientY;
+    };
+    this.onMouseUpFallbackHandler = () => {
+      this.isDraggingView = false;
+    };
+    this.onMouseMoveFallbackHandler = (e: MouseEvent) => {
+      if (!this.fallbackActive || !this.isDraggingView) return;
+      const dx = e.clientX - this.lastMouseX;
+      const dy = e.clientY - this.lastMouseY;
+      this.lastMouseX = e.clientX;
+      this.lastMouseY = e.clientY;
+      this.fallbackEuler.setFromQuaternion(this.camera.quaternion);
+      this.fallbackEuler.y -= dx * 0.0025;
+      this.fallbackEuler.x = THREE.MathUtils.clamp(
+        this.fallbackEuler.x - dy * 0.0025,
+        -Math.PI * 0.46,
+        Math.PI * 0.46
+      );
+      this.camera.quaternion.setFromEuler(this.fallbackEuler);
+    };
+    domElement.addEventListener('mousedown', this.onMouseDownFallbackHandler);
+    window.addEventListener('mouseup', this.onMouseUpFallbackHandler);
+    window.addEventListener('mousemove', this.onMouseMoveFallbackHandler);
+
+    // 手电筒永久保持 visible=true（通过 intensity=0/145 切换），避免切换黑夜或按 F 时触发全场景 Shader 重编译
+    this.flashlight = new THREE.SpotLight(0xfff1d4, 0, 72, Math.PI / 4.8, 0.52, 1.3);
+    this.flashlight.position.set(0.24, -0.18, -0.15);
     this.flashlight.castShadow = true;
-    this.flashlight.shadow.mapSize.width = 1024;
-    this.flashlight.shadow.mapSize.height = 1024;
+    this.flashlight.shadow.mapSize.width = 512;
+    this.flashlight.shadow.mapSize.height = 512;
     this.flashlight.shadow.camera.near = 0.4;
-    this.flashlight.shadow.camera.far = 55;
+    this.flashlight.shadow.camera.far = 65;
+    this.flashlight.shadow.bias = -0.0005;
 
     this.flashlightTarget = new THREE.Object3D();
-    this.flashlightTarget.position.set(0, -0.05, -10);
+    this.flashlightTarget.position.set(0, -0.04, -12);
     this.camera.add(this.flashlight);
     this.camera.add(this.flashlightTarget);
     this.flashlight.target = this.flashlightTarget;
 
-    // 极微弱的近身环境补光，避免黑夜紧贴墙面时完全漆黑
-    this.nightNearLight = new THREE.PointLight(0x4b6a9c, 1.4, 8, 2);
+    // 手电筒空气微雾体积光束（参考 Saltline 菲涅尔衰减光锥）
+    const beamGeo = new THREE.ConeGeometry(2.6, 14, 18, 1, true);
+    beamGeo.translate(0, -7, 0);
+    beamGeo.rotateX(Math.PI / 2);
+    const beamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xffe9c2) },
+      },
+      vertexShader: /* glsl */ `
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mv.xyz;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        varying vec2 vUv;
+        uniform vec3 uColor;
+        void main() {
+          float fresnel = pow(abs(dot(normalize(vNormalView), normalize(vViewPos))), 2.2);
+          float distFade = smoothstep(0.0, 0.9, vUv.y) * smoothstep(1.0, 0.92, vUv.y);
+          float a = fresnel * distFade * 0.055;
+          gl_FragColor = vec4(uColor * a, a);
+        }
+      `,
+    });
+    this.flashlightBeamCone = new THREE.Mesh(beamGeo, beamMat);
+    this.flashlightBeamCone.position.set(0.24, -0.18, -0.25);
+    this.camera.add(this.flashlightBeamCone);
+
+    // 极微弱的近身环境补光（同样通过 intensity 切换避免改光源数）
+    this.nightNearLight = new THREE.PointLight(0x5273a8, 0, 10, 1.8);
     this.nightNearLight.position.set(0, 0, 0);
     this.camera.add(this.nightNearLight);
 
@@ -103,7 +195,7 @@ export class PlayerController {
   }
 
   public get isLocked(): boolean {
-    return this.controls.isLocked;
+    return this.controls.isLocked || this.fallbackActive;
   }
 
   public get isFlashlightActive(): boolean {
@@ -115,14 +207,34 @@ export class PlayerController {
   }
 
   public lock(): void {
-    if (!this.controls.isLocked) {
-      this.controls.lock();
+    if (this.controls.isLocked || this.fallbackActive) return;
+    try {
+      const maybePromise = this.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {
+          this.activateFallbackLook();
+        });
+      }
+    } catch {
+      this.activateFallbackLook();
     }
+  }
+
+  private activateFallbackLook(): void {
+    if (this.fallbackActive) return;
+    this.fallbackActive = true;
+    this.isDraggingView = false;
+    this.callbacks.onLock();
   }
 
   public unlock(): void {
     if (this.controls.isLocked) {
       this.controls.unlock();
+    } else if (this.fallbackActive) {
+      this.fallbackActive = false;
+      this.isDraggingView = false;
+      this.keys.clear();
+      this.callbacks.onUnlock();
     }
   }
 
@@ -156,7 +268,7 @@ export class PlayerController {
   }
 
   public update(delta: number): void {
-    if (!this.controls.isLocked) return;
+    if (!this.isLocked) return;
 
     // 限制单帧最大 delta，防止切屏回来穿透建筑
     const dt = Math.min(delta, 0.05);
@@ -200,15 +312,16 @@ export class PlayerController {
 
   private moveWithCollision(dx: number, dz: number): void {
     const pos = this.camera.position;
-    const limit = CAMPUS_CONFIG.HALF_WORLD - 1.0;
+    const limitX = CAMPUS_CONFIG.HALF_WORLD_X - 1.0;
+    const limitZ = CAMPUS_CONFIG.HALF_WORLD_Z - 1.0;
 
     // 分别检测 X 轴与 Z 轴移动，实现贴墙顺滑滑动而不卡死
-    const nextX = THREE.MathUtils.clamp(pos.x + dx, -limit, limit);
+    const nextX = THREE.MathUtils.clamp(pos.x + dx, -limitX, limitX);
     if (!this.collidesAt(nextX, pos.y, pos.z)) {
       pos.x = nextX;
     }
 
-    const nextZ = THREE.MathUtils.clamp(pos.z + dz, -limit, limit);
+    const nextZ = THREE.MathUtils.clamp(pos.z + dz, -limitZ, limitZ);
     if (!this.collidesAt(pos.x, pos.y, nextZ)) {
       pos.z = nextZ;
     }
@@ -247,7 +360,13 @@ export class PlayerController {
       return;
     }
 
-    if (!this.controls.isLocked) return;
+    // ESC 在降级拖拽模式下也可呼出暂停菜单
+    if (e.code === 'Escape' && this.fallbackActive) {
+      this.unlock();
+      return;
+    }
+
+    if (!this.isLocked) return;
 
     this.keys.add(e.code);
 
@@ -263,13 +382,19 @@ export class PlayerController {
 
   private updateFlashlightState(): void {
     const isNight = this.currentMode === 'night';
-    this.flashlight.visible = isNight && this.flashlightDesiredOn;
-    this.nightNearLight.visible = isNight;
+    const showBeam = isNight && this.flashlightDesiredOn;
+    this.flashlight.intensity = showBeam ? 145 : 0;
+    this.flashlightBeamCone.visible = showBeam;
+    this.nightNearLight.intensity = isNight ? 2.2 : 0;
   }
 
   public dispose(): void {
     window.removeEventListener('keydown', this.onKeyDownHandler);
     window.removeEventListener('keyup', this.onKeyUpHandler);
+    document.removeEventListener('pointerlockerror', this.onPointerLockErrorHandler);
+    this.domElement.removeEventListener('mousedown', this.onMouseDownFallbackHandler);
+    window.removeEventListener('mouseup', this.onMouseUpFallbackHandler);
+    window.removeEventListener('mousemove', this.onMouseMoveFallbackHandler);
     this.controls.dispose();
   }
 }

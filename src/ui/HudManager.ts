@@ -22,8 +22,12 @@ export class HudManager {
   private flashlightBadge!: HTMLElement;
 
   private nightStatsPanel!: HTMLElement;
+  private waveNumberEl!: HTMLElement;
+  private remainingZombiesEl!: HTMLElement;
   private killCountEl!: HTMLElement;
-  private activeZombieEl!: HTMLElement;
+  private waveBannerEl!: HTMLElement;
+  private waveBannerTitleEl!: HTMLElement;
+  private waveBannerSubEl!: HTMLElement;
 
   private healthPanel!: HTMLElement;
   private healthFillEl!: HTMLElement;
@@ -44,6 +48,7 @@ export class HudManager {
   private pauseModeHintEl!: HTMLElement;
 
   private gameOverOverlayEl!: HTMLElement;
+  private finalWaveEl!: HTMLElement;
   private finalKillsEl!: HTMLElement;
   private gameOverRestartBtn!: HTMLButtonElement;
   private gameOverDayBtn!: HTMLButtonElement;
@@ -51,6 +56,7 @@ export class HudManager {
   private toastEl!: HTMLElement;
 
   private toastTimer: number | null = null;
+  private waveBannerTimer: number | null = null;
   private hitMarkerTimer: number | null = null;
   private damageFlashTimer: number | null = null;
   private hasStartedOnce = false;
@@ -76,9 +82,16 @@ export class HudManager {
         </div>
 
         <div class="hud-top-right hidden" id="hud-night-stats">
+          <div class="hud-stat-pill wave-pill">🌊 第 <strong id="hud-wave-number">1</strong> 波</div>
+          <div class="hud-stat-pill">🧟 剩余僵尸：<strong id="hud-wave-remaining">0</strong></div>
           <div class="hud-stat-pill">💀 击杀：<strong id="hud-kill-count">0</strong></div>
-          <div class="hud-stat-pill">🧟 场上僵尸：<strong id="hud-active-zombies">0</strong></div>
         </div>
+      </div>
+
+      <!-- 波次提示大横幅 -->
+      <div class="hud-wave-banner" id="hud-wave-banner">
+        <div class="wave-banner-title" id="hud-wave-banner-title"></div>
+        <div class="wave-banner-sub" id="hud-wave-banner-sub"></div>
       </div>
 
       <!-- 屏幕中心准星（仅黑夜模式显示） -->
@@ -140,7 +153,7 @@ export class HudManager {
           <div class="modal-eyebrow danger">GAME OVER</div>
           <h1 class="modal-title">校园失守</h1>
           <p class="modal-subtitle">
-            本次夜晚共击杀僵尸：<strong id="hud-final-kills">0</strong> 只
+            坚守至 <strong>第 <span id="hud-final-wave">1</span> 波</strong>，共击杀僵尸：<strong id="hud-final-kills">0</strong> 只
           </p>
 
           <div class="modal-actions">
@@ -156,8 +169,12 @@ export class HudManager {
     this.flashlightBadge = this.query('#hud-flashlight-badge');
 
     this.nightStatsPanel = this.query('#hud-night-stats');
+    this.waveNumberEl = this.query('#hud-wave-number');
+    this.remainingZombiesEl = this.query('#hud-wave-remaining');
     this.killCountEl = this.query('#hud-kill-count');
-    this.activeZombieEl = this.query('#hud-active-zombies');
+    this.waveBannerEl = this.query('#hud-wave-banner');
+    this.waveBannerTitleEl = this.query('#hud-wave-banner-title');
+    this.waveBannerSubEl = this.query('#hud-wave-banner-sub');
 
     this.healthPanel = this.query('#hud-health-panel');
     this.healthFillEl = this.query('#hud-health-fill');
@@ -178,6 +195,7 @@ export class HudManager {
     this.pauseModeHintEl = this.query('#hud-pause-mode-hint');
 
     this.gameOverOverlayEl = this.query('#hud-gameover-overlay');
+    this.finalWaveEl = this.query('#hud-final-wave');
     this.finalKillsEl = this.query('#hud-final-kills');
     this.gameOverRestartBtn = this.query('#btn-gameover-restart');
     this.gameOverDayBtn = this.query('#btn-gameover-day');
@@ -236,11 +254,12 @@ export class HudManager {
       ? '🔦 手电筒：开 [F]'
       : '🔦 手电筒：关 [F]';
 
-    // 夜晚统计与生命值面板
+    // 夜晚波次、剩余僵尸与生命值面板
     this.nightStatsPanel.classList.toggle('hidden', !isNight);
     this.healthPanel.classList.toggle('hidden', !isNight);
+    this.waveNumberEl.textContent = String(state.wave);
+    this.remainingZombiesEl.textContent = `${state.remainingInWave} / ${state.waveTotal}`;
     this.killCountEl.textContent = String(state.kills);
-    this.activeZombieEl.textContent = String(state.activeZombies);
 
     const hpPercent = Math.max(0, Math.min(100, (state.health / state.maxHealth) * 100));
     this.healthFillEl.style.width = `${hpPercent}%`;
@@ -273,7 +292,21 @@ export class HudManager {
 
     // 死亡结算弹窗
     this.gameOverOverlayEl.classList.toggle('hidden', !state.isGameOver);
+    this.finalWaveEl.textContent = String(state.wave);
     this.finalKillsEl.textContent = String(state.kills);
+  }
+
+  public showWaveBanner(title: string, subtitle: string, durationMs = 2600): void {
+    this.waveBannerTitleEl.textContent = title;
+    this.waveBannerSubEl.textContent = subtitle;
+    this.waveBannerEl.classList.add('visible');
+
+    if (this.waveBannerTimer !== null) {
+      window.clearTimeout(this.waveBannerTimer);
+    }
+    this.waveBannerTimer = window.setTimeout(() => {
+      this.waveBannerEl.classList.remove('visible');
+    }, durationMs);
   }
 
   public flashHitMarker(killed: boolean): void {

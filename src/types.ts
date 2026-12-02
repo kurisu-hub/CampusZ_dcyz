@@ -2,6 +2,8 @@ import * as THREE from 'three';
 
 export type GameMode = 'day' | 'night';
 
+export type ZombieState = 'run' | 'attack' | 'death';
+
 export interface ColliderBox {
   id: string;
   box: THREE.Box3;
@@ -32,6 +34,9 @@ export interface HudSnapshot {
   maxHealth: number;
   kills: number;
   activeZombies: number;
+  wave: number;
+  remainingInWave: number;
+  waveTotal: number;
   flashlightOn: boolean;
   activeMemory: MemoryPointData | null;
 }

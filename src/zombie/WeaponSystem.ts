@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WEAPON_CONFIG } from '../config';
 import type { GameMode } from '../types';
+import type { SoundEffects } from './SoundEffects';
 import type { ZombieHitResult, ZombieManager } from './ZombieManager';
 
 export interface WeaponCallbacks {
@@ -9,13 +10,15 @@ export interface WeaponCallbacks {
 }
 
 /**
- * 简易第一人称射击系统（仅在黑夜模式生效）：
- * - 鼠标左键触发屏幕中心射线检测（Raycast），并考虑建筑遮挡
- * - 枪模后坐力动画 + 枪口闪光（Mesh + PointLight）+ 轻量合成枪声
+ * 第一人称射击系统（仅在黑夜模式生效）：
+ * - 鼠标左键触发屏幕中心射线检测（Raycast），自动考虑建筑遮挡并支持爆头暴击
+ * - 枪模后坐力动画 + 枪口闪光（Mesh + PointLight）
+ * - Web Audio 合成枪声、命中反馈音与击杀确认音
  */
 export class WeaponSystem {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly zombieManager: ZombieManager;
+  private readonly sfx: SoundEffects;
   private readonly callbacks: WeaponCallbacks;
 
   private environmentMeshes: THREE.Object3D[] = [];
@@ -34,38 +37,85 @@ export class WeaponSystem {
   private muzzleFlashTimer = 0;
   private recoilOffset = 0;
 
-  private audioCtx: AudioContext | null = null;
   private readonly onMouseDownHandler: (e: MouseEvent) => void;
 
   constructor(
     camera: THREE.PerspectiveCamera,
     zombieManager: ZombieManager,
+    sfx: SoundEffects,
     callbacks: WeaponCallbacks
   ) {
     this.camera = camera;
     this.zombieManager = zombieManager;
+    this.sfx = sfx;
     this.callbacks = callbacks;
 
     this.raycaster.far = WEAPON_CONFIG.MAX_RANGE;
 
-    // 构建极简枪械占位模型（仅黑夜模式可见）
+    // 构建战术手枪/微冲第一人称模型（深色哑光金属滑套 + 握把 + 战术导轨手电 + 夜光瞄具）
     this.weaponGroup.position.copy(this.baseWeaponPos);
 
-    const gunBodyMat = new THREE.MeshStandardMaterial({
-      color: 0x2b303a,
-      roughness: 0.45,
-      metalness: 0.65,
+    const slideMat = new THREE.MeshStandardMaterial({
+      color: 0x1e232b,
+      roughness: 0.36,
+      metalness: 0.78,
     });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.34), gunBodyMat);
-    this.weaponGroup.add(body);
+    const frameMat = new THREE.MeshStandardMaterial({
+      color: 0x13161b,
+      roughness: 0.68,
+      metalness: 0.25,
+    });
+    const barrelMat = new THREE.MeshStandardMaterial({
+      color: 0x0d1014,
+      metalness: 0.9,
+      roughness: 0.22,
+    });
+    const sightMat = new THREE.MeshBasicMaterial({ color: 0x52ffb8 });
 
+    // 上滑套（细长利落，不再是粗大方块）
+    const slide = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.062, 0.34), slideMat);
+    slide.position.set(0, 0.015, 0);
+    this.weaponGroup.add(slide);
+
+    // 下机匣与战术导轨
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.036, 0.29), frameMat);
+    frame.position.set(0, -0.028, 0.01);
+    this.weaponGroup.add(frame);
+
+    // 倾斜握把
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.13, 0.068), frameMat);
+    grip.position.set(0, -0.095, 0.11);
+    grip.rotation.x = 0.26;
+    this.weaponGroup.add(grip);
+
+    // 枪管与消焰制退器
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.018, 0.022, 0.28, 10),
-      new THREE.MeshStandardMaterial({ color: 0x16191f, metalness: 0.85, roughness: 0.3 })
+      new THREE.CylinderGeometry(0.014, 0.016, 0.12, 10),
+      barrelMat
     );
     barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.02, -0.26);
+    barrel.position.set(0, 0.015, -0.22);
     this.weaponGroup.add(barrel);
+
+    // 枪管下方挂装战术强光灯筒
+    const tacLight = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.016, 0.016, 0.09, 10),
+      slideMat
+    );
+    tacLight.rotation.x = Math.PI / 2;
+    tacLight.position.set(0, -0.028, -0.14);
+    this.weaponGroup.add(tacLight);
+
+    // 三点式氚光夜视准星（微弱绿光辅助瞄准）
+    const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.014, 0.012), sightMat);
+    frontSight.position.set(0, 0.052, -0.15);
+    this.weaponGroup.add(frontSight);
+    const rearSightL = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.012, 0.012), sightMat);
+    rearSightL.position.set(-0.014, 0.05, 0.14);
+    this.weaponGroup.add(rearSightL);
+    const rearSightR = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.012, 0.012), sightMat);
+    rearSightR.position.set(0.014, 0.05, 0.14);
+    this.weaponGroup.add(rearSightR);
 
     // 枪口闪光特效（火焰星芒占位 + 动态点光源）
     const flashGeo = new THREE.OctahedronGeometry(0.09, 0);
@@ -79,9 +129,10 @@ export class WeaponSystem {
     this.muzzleFlashMesh.visible = false;
     this.weaponGroup.add(this.muzzleFlashMesh);
 
-    this.muzzleLight = new THREE.PointLight(0xffb703, 18, 12, 2);
+    // 枪口闪光点光源保持常驻 visible=true（通过 intensity=0/18 开关），消除首枪开火 Shader 重编译卡顿
+    this.muzzleLight = new THREE.PointLight(0xffb703, 0, 12, 2);
     this.muzzleLight.position.set(0, 0.05, -0.5);
-    this.muzzleLight.visible = false;
+    this.muzzleLight.visible = true;
     this.weaponGroup.add(this.muzzleLight);
 
     this.weaponGroup.visible = false;
@@ -104,7 +155,7 @@ export class WeaponSystem {
     this.weaponGroup.visible = mode === 'night';
     if (mode !== 'night') {
       this.muzzleFlashMesh.visible = false;
-      this.muzzleLight.visible = false;
+      this.muzzleLight.intensity = 0;
     }
   }
 
@@ -119,7 +170,7 @@ export class WeaponSystem {
       this.muzzleFlashTimer -= dt;
       if (this.muzzleFlashTimer <= 0) {
         this.muzzleFlashMesh.visible = false;
-        this.muzzleLight.visible = false;
+        this.muzzleLight.intensity = 0;
       }
     }
 
@@ -146,9 +197,9 @@ export class WeaponSystem {
 
     this.fireCooldown = WEAPON_CONFIG.FIRE_COOLDOWN;
     this.triggerMuzzleFeedback();
-    this.playGunshotSound();
+    this.sfx.playGunshot();
 
-    // 从屏幕中心发出射线，同时检测僵尸与建筑，避免隔墙击中
+    // 从屏幕中心发出射线，同时检测存活僵尸与建筑，避免隔墙击中
     this.raycaster.setFromCamera(this.screenCenter, this.camera);
     const targets: THREE.Object3D[] = [
       ...this.zombieManager.getHitTargets(),
@@ -160,11 +211,28 @@ export class WeaponSystem {
       const firstHit = hits[0];
       const zombieId = firstHit.object.userData?.zombieId as number | undefined;
       if (typeof zombieId === 'number') {
+        const groundY = this.zombieManager.getZombieGroundY(zombieId);
+        const hitHeight = firstHit.point.y - groundY;
+        const isHeadshot = hitHeight >= WEAPON_CONFIG.HEADSHOT_HEIGHT_THRESHOLD;
+        const damage = isHeadshot
+          ? WEAPON_CONFIG.DAMAGE * WEAPON_CONFIG.HEADSHOT_MULTIPLIER
+          : WEAPON_CONFIG.DAMAGE;
+
         const result = this.zombieManager.damageZombie(
           zombieId,
-          WEAPON_CONFIG.DAMAGE,
-          this.raycaster.ray.direction
+          damage,
+          firstHit.point,
+          this.raycaster.ray.direction,
+          isHeadshot
         );
+
+        if (result.hit) {
+          this.sfx.playHit(result.isHeadshot);
+          if (result.killed) {
+            this.sfx.playKill();
+          }
+        }
+
         this.callbacks.onShotResult(result);
         return;
       }
@@ -173,6 +241,8 @@ export class WeaponSystem {
     this.callbacks.onShotResult({
       hit: false,
       killed: false,
+      isHeadshot: false,
+      damage: 0,
       kills: this.zombieManager.killCount,
     });
   }
@@ -183,63 +253,12 @@ export class WeaponSystem {
     this.muzzleFlashMesh.rotation.z = Math.random() * Math.PI * 2;
     const scale = 0.85 + Math.random() * 0.5;
     this.muzzleFlashMesh.scale.set(scale, scale, scale);
-    this.muzzleLight.visible = true;
+    this.muzzleLight.intensity = 18;
     this.recoilOffset = 0.09;
-  }
-
-  /**
-   * 纯 Web Audio 合成短促枪声，无需外部音频文件
-   */
-  private playGunshotSound(): void {
-    try {
-      if (!this.audioCtx) {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) return;
-        this.audioCtx = new AudioCtx();
-      }
-      if (this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume();
-      }
-
-      const now = this.audioCtx.currentTime;
-      const duration = 0.11;
-      const sampleRate = this.audioCtx.sampleRate;
-      const buffer = this.audioCtx.createBuffer(1, Math.floor(sampleRate * duration), sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < data.length; i++) {
-        const decay = Math.pow(1 - i / data.length, 2.2);
-        data[i] = (Math.random() * 2 - 1) * decay;
-      }
-
-      const noise = this.audioCtx.createBufferSource();
-      noise.buffer = buffer;
-
-      const filter = this.audioCtx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(1600, now);
-      filter.frequency.exponentialRampToValueAtTime(220, now + duration);
-
-      const gain = this.audioCtx.createGain();
-      gain.gain.setValueAtTime(0.22, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-
-      noise.connect(filter);
-      filter.connect(gain);
-      gain.connect(this.audioCtx.destination);
-      noise.start(now);
-    } catch {
-      // 忽略浏览器音频策略限制
-    }
   }
 
   public dispose(): void {
     window.removeEventListener('mousedown', this.onMouseDownHandler);
     this.camera.remove(this.weaponGroup);
-    if (this.audioCtx) {
-      void this.audioCtx.close();
-      this.audioCtx = null;
-    }
   }
 }
