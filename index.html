@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CampusZ - 3D 校园漫游 & 夜晚打僵尸</title>
+    <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body>
     <div id="app">
@@ -12,7 +13,31 @@
 
       <!-- HUD 界面层 -->
       <div id="hud-root"></div>
+
+      <div id="startup-overlay" class="hud-modal-overlay startup-overlay">
+        <div class="hud-modal-card">
+          <h1 class="modal-title">3D 校园互动漫游</h1>
+          <p id="startup-status" class="modal-subtitle" role="status">正在启动校园场景…</p>
+          <button id="startup-retry" class="btn-secondary" type="button" hidden>重新加载</button>
+          <noscript>请启用 JavaScript 后重新打开页面。</noscript>
+        </div>
+      </div>
     </div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="./src/main.ts"></script>
+    <script>
+      // 文件直开或入口模块下载失败时，场景代码尚未运行，由页面本身显示提示。
+      const startupStatus = document.getElementById('startup-status');
+      const startupRetry = document.getElementById('startup-retry');
+      if (location.protocol === 'file:') {
+        startupStatus.textContent = '请在项目目录运行 npm run dev，然后打开终端显示的网址。';
+      } else {
+        const entry = document.querySelector('script[type="module"][src]:not([src$="/@vite/client"])');
+        entry?.addEventListener('error', () => {
+          startupStatus.textContent = '校园程序加载失败，请重新加载页面。';
+          startupRetry.hidden = false;
+        });
+      }
+      startupRetry.addEventListener('click', () => location.reload());
+    </script>
   </body>
 </html>

@@ -8,6 +8,8 @@ import {
   injectWorldDetailShader,
   type ProceduralPBR,
 } from './ProceduralPBR';
+import type { GpuPBRGenerator } from './GpuPBRGenerator';
+import { TeachingHallFinishes } from './TeachingHallFinishes';
 
 const NON_COLLIDER_KEYWORDS = [
   'ground',
@@ -38,13 +40,20 @@ export class CampusBuilder {
   private readonly gltfLoader: GLTFLoader;
   private readonly dracoLoader: DRACOLoader;
   private readonly pbr: ProceduralPBR;
+  private readonly gpuPbr: GpuPBRGenerator;
+  private hallFinishes?: TeachingHallFinishes;
 
   private readonly enhancedMaterials = new Set<THREE.Material>();
+  private readonly entranceLamps: THREE.PointLight[] = [];
+  private readonly hallLightSockets: THREE.Vector3[] = [];
+  private readonly hallInteriorFloors: THREE.Box3[] = [];
+  private readonly hallLights = new Set<THREE.MeshStandardMaterial>();
   private readonly windowMaterials: THREE.MeshStandardMaterial[] = [];
   private readonly lampGlowMaterials: THREE.MeshStandardMaterial[] = [];
 
-  constructor(pbr: ProceduralPBR) {
+  constructor(pbr: ProceduralPBR, gpuPbr: GpuPBRGenerator) {
     this.pbr = pbr;
+    this.gpuPbr = gpuPbr;
     this.dracoLoader = new DRACOLoader();
     this.dracoLoader.setDecoderPath(CAMPUS_CONFIG.DRACO_DECODER_PATH);
 
@@ -60,6 +69,11 @@ export class CampusBuilder {
   public applyModeVisuals(mode: 'day' | 'night'): void {
     const isNight = mode === 'night';
     this.pbr.sharedUniforms.uWetness.value = isNight ? 0.88 : 0.0;
+
+    for (const lamp of this.entranceLamps) lamp.intensity = isNight ? 24 : 0;
+    for (const mat of this.hallLights) {
+      mat.emissiveIntensity = isNight ? (mat.name === 'Hall_Opal' ? 2 : 0.78) : 0.06;
+    }
 
     for (const mat of this.windowMaterials) {
       if (isNight) {
@@ -83,6 +97,48 @@ export class CampusBuilder {
         mat.emissive.setHex(0x000000);
         mat.emissiveIntensity = 0.0;
       }
+    }
+  }
+
+  /** 首层沿用入口的两盏点光源，只照亮玩家附近灯位，避免增加全校园着色器的光源数。 */
+  public updateHallLighting(player: THREE.Vector3, mode: 'day' | 'night'): void {
+    if (this.hallLightSockets.length < 2) return;
+    const inside = this.hallInteriorFloors.some(({ min, max }) =>
+      player.x >= min.x && player.x <= max.x && player.z >= min.z && player.z <= max.z);
+    if (!inside) {
+      for (let i = 0; i < this.entranceLamps.length; i++) {
+        const lamp = this.entranceLamps[i];
+        lamp.position.set(i === 0 ? -106.1 : -97.4, 3.22, 2.3);
+        lamp.color.setHex(0xffc98a);
+        lamp.intensity = mode === 'night' ? 24 : 0;
+        lamp.distance = 10;
+      }
+      return;
+    }
+
+    let nearest = -1;
+    let second = -1;
+    let firstDistance = Infinity;
+    let secondDistance = Infinity;
+    for (let i = 0; i < this.hallLightSockets.length; i++) {
+      const point = this.hallLightSockets[i];
+      const distance = (point.x - player.x) ** 2 + (point.z - player.z) ** 2;
+      if (distance < firstDistance) {
+        second = nearest;
+        secondDistance = firstDistance;
+        nearest = i;
+        firstDistance = distance;
+      } else if (distance < secondDistance) {
+        second = i;
+        secondDistance = distance;
+      }
+    }
+    for (let i = 0; i < this.entranceLamps.length; i++) {
+      const lamp = this.entranceLamps[i];
+      lamp.position.copy(this.hallLightSockets[i === 0 ? nearest : second]);
+      lamp.color.setHex(0xffead3);
+      lamp.intensity = mode === 'night' ? 9 : 13;
+      lamp.distance = 7.7;
     }
   }
 
@@ -110,7 +166,20 @@ export class CampusBuilder {
   }
 
   private async loadCustomCampusModel(url: string): Promise<CampusBuildResult> {
-    const gltf = await this.gltfLoader.loadAsync(url);
+    const [gltf, corridor, finishes] = await Promise.all([
+      this.gltfLoader.loadAsync(url),
+      this.gltfLoader.loadAsync('/models/teaching-hall-corridor.glb')
+        .catch((err) => {
+          console.warn('[CampusBuilder] 首层走廊加载失败，使用原教学楼。', err);
+          return undefined;
+        }),
+      TeachingHallFinishes.load(this.pbr.sharedUniforms.uWetness, this.pbr.anisotropy)
+        .catch((err) => {
+          console.warn('[CampusBuilder] 教学楼精修贴图不可用，继续使用原材质。', err);
+          return undefined;
+        }),
+    ]);
+    this.hallFinishes = finishes;
     const campusGroup = new THREE.Group();
     campusGroup.name = 'CustomCampusRoot';
     campusGroup.add(gltf.scene);
@@ -125,6 +194,22 @@ export class CampusBuilder {
       const lowerName = obj.name.toLowerCase();
       const parentName = obj.parent?.name.toLowerCase() ?? '';
       const combinedName = `${parentName} ${lowerName}`;
+
+      // 南门由独立模型及通道设施接管，跳过校园文件里的旧门体和旧碰撞。
+      if (combinedName.includes('maingate_')) {
+        obj.visible = false;
+        return;
+      }
+      // 新模型带独立地板和墙体，旧教学楼的整块封闭碰撞不能继续挡在门廊上。
+      if (corridor && (
+        combinedName.includes('building_main_')
+        || combinedName.includes('ground_mainbldg_steps')
+        || combinedName.includes('no_collider_mainbldg_banner')
+      )) {
+        obj.visible = false;
+        return;
+      }
+
       const isDedicatedCollider =
         lowerName.startsWith('collider_') || parentName.startsWith('collider_');
 
@@ -137,6 +222,7 @@ export class CampusBuilder {
         obj.receiveShadow = true;
         environmentMeshes.push(obj);
         this.applyPBRToMesh(obj, combinedName);
+        this.hallFinishes?.applyApproachPaving(obj);
       }
 
       const skipCollider = NON_COLLIDER_KEYWORDS.some((kw) => combinedName.includes(kw));
@@ -154,6 +240,48 @@ export class CampusBuilder {
         }
       }
     });
+
+    try {
+      const hall = corridor ?? await this.gltfLoader.loadAsync('/models/teaching-hall.glb');
+      campusGroup.add(hall.scene);
+      hall.scene.updateWorldMatrix(true, true);
+      for (const x of [-106.1, -97.4]) {
+        const lamp = new THREE.PointLight(0xffc98a, 0, 10, 2);
+        lamp.position.set(x, corridor ? 3.22 : 3.8, 2.3);
+        hall.scene.add(lamp);
+        this.entranceLamps.push(lamp);
+      }
+      hall.scene.traverse((obj) => {
+        const name = obj.name.toLowerCase();
+        if (name.startsWith('lightsocket_hall_')) {
+          this.hallLightSockets.push(obj.getWorldPosition(new THREE.Vector3()));
+          return;
+        }
+        if (!(obj instanceof THREE.Mesh)) return;
+        const isWalkable = name.startsWith('walk_hall_');
+        if (isWalkable || name.startsWith('collider_hall_')) {
+          obj.visible = false;
+          const box = new THREE.Box3().setFromObject(obj);
+          if (!box.isEmpty()) {
+            colliders.push({ id: obj.name, box, walkable: isWalkable });
+            if (name === 'walk_hall_corridor' || name === 'walk_hall_lobby') this.hallInteriorFloors.push(box);
+          }
+          return;
+        }
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+        environmentMeshes.push(obj);
+        if (corridor) this.hallFinishes?.applyHall(obj);
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of materials) {
+          if (mat instanceof THREE.MeshStandardMaterial && ['Hall_Occupied', 'Hall_Opal', 'Hall_Clock_face'].includes(mat.name)) {
+            this.hallLights.add(mat);
+          }
+        }
+      });
+    } catch (err) {
+      console.warn('[CampusBuilder] 教学楼立面未加载，保留原教学楼。', err);
+    }
 
     this.addBoundaryCollidersOnly(colliders);
 
@@ -186,17 +314,32 @@ export class CampusBuilder {
     if (combinedName.includes('maingate_sign_face')) {
       const signMat = new THREE.MeshStandardMaterial({
         map: this.pbr.gateSignMap,
-        roughness: 0.35,
-        metalness: 0.45,
-        emissive: new THREE.Color(0x3a2408),
-        emissiveIntensity: 0.25,
+        normalMap: this.pbr.granite.normalMap,
+        normalScale: new THREE.Vector2(0.35, 0.35),
+        roughness: 0.62,
+        metalness: 0.06,
+        emissive: new THREE.Color(0x281e1c),
+        emissiveIntensity: 0.14,
       });
       mesh.material = signMat;
       mesh.castShadow = false;
       return;
     }
 
-    // 2. 其余无 UV 的网格按真实物理米制尺寸生成世界三平面盒式投影 UV
+    if (combinedName.includes('mainbldg_banner')) {
+      const bannerMat = new THREE.MeshStandardMaterial({
+        map: this.pbr.mainBannerMap,
+        roughness: 0.55,
+        metalness: 0.1,
+        emissive: new THREE.Color(0x3a0c0a),
+        emissiveIntensity: 0.18,
+      });
+      mesh.material = bannerMat;
+      mesh.castShadow = false;
+      return;
+    }
+
+    // 2. 在 UV0 上按真实物理米制尺寸生成世界三平面盒式投影 UV（保留 Blender 导出的 UV1 Cycles AO 通道！）
     const tileMeters = this.pickTileMeters(combinedName);
     applyWorldBoxUVs(mesh, tileMeters);
 
@@ -207,15 +350,23 @@ export class CampusBuilder {
       if (this.enhancedMaterials.has(m)) continue;
       this.enhancedMaterials.add(m);
 
+      // 若该精修建筑带有 Blender Cycles 烘焙的 AO 贴图 (uv1)，启用高权重环境遮蔽并降低程序化重复压暗
+      const hasBakedAO = Boolean(m.aoMap);
+      if (hasBakedAO && m.aoMap) {
+        m.aoMapIntensity = 0.88;
+        m.aoMap.anisotropy = this.pbr.anisotropy;
+      }
+      const wallGroundAO = hasBakedAO ? 0.16 : 0.4;
+
       const matName = m.name.toLowerCase();
 
       if (matName.includes('plaza')) {
-        m.map = this.pbr.plazaPavers.map;
-        m.normalMap = this.pbr.plazaPavers.normalMap;
-        m.normalScale = new THREE.Vector2(0.95, 0.95);
-        m.roughnessMap = this.pbr.plazaPavers.roughnessMap;
+        m.map = this.gpuPbr.pavers.map;
+        m.normalMap = this.gpuPbr.pavers.normalMap;
+        m.normalScale = new THREE.Vector2(1.1, 1.1);
+        m.roughnessMap = this.gpuPbr.pavers.roughnessMap;
         m.color.setHex(0xffffff);
-        m.roughness = 0.88;
+        m.roughness = 0.84;
         m.metalness = 0.04;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: true,
@@ -223,12 +374,12 @@ export class CampusBuilder {
           macroVariation: 0.12,
         });
       } else if (matName.includes('road')) {
-        m.map = this.pbr.asphalt.map;
-        m.normalMap = this.pbr.asphalt.normalMap;
-        m.normalScale = new THREE.Vector2(0.9, 0.9);
-        m.roughnessMap = this.pbr.asphalt.roughnessMap;
+        m.map = this.gpuPbr.asphalt.map;
+        m.normalMap = this.gpuPbr.asphalt.normalMap;
+        m.normalScale = new THREE.Vector2(1.05, 1.05);
+        m.roughnessMap = this.gpuPbr.asphalt.roughnessMap;
         m.color.setHex(0xffffff);
-        m.roughness = 0.9;
+        m.roughness = 0.88;
         m.metalness = 0.03;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: true,
@@ -271,40 +422,79 @@ export class CampusBuilder {
           groundAOStrength: 0.1,
           macroVariation: 0.1,
         });
-      } else if (matName.includes('wallbrick') || matName.includes('roofred')) {
-        m.map = this.pbr.brick.map;
-        m.normalMap = this.pbr.brick.normalMap;
-        m.normalScale = new THREE.Vector2(1.05, 1.05);
-        m.roughnessMap = this.pbr.brick.roughnessMap;
-        m.color.setHex(0xf3ebe6);
-        m.roughness = 0.88;
+      } else if (matName.includes('wallbrick')) {
+        m.map = this.gpuPbr.brick.map;
+        m.normalMap = this.gpuPbr.brick.normalMap;
+        m.normalScale = new THREE.Vector2(1.15, 1.15);
+        m.roughnessMap = this.gpuPbr.brick.roughnessMap;
+        m.color.setHex(0xffffff);
+        m.roughness = 0.86;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: false,
-          groundAOStrength: 0.42,
-          macroVariation: 0.12,
+          groundAOStrength: wallGroundAO,
+          macroVariation: 0.1,
+        });
+      } else if (matName.includes('granitewhite')) {
+        m.map = this.gpuPbr.whiteGranite.map;
+        m.normalMap = this.gpuPbr.whiteGranite.normalMap;
+        m.normalScale = new THREE.Vector2(0.95, 0.95);
+        m.roughnessMap = this.gpuPbr.whiteGranite.roughnessMap;
+        m.color.setHex(0xffffff);
+        m.roughness = 0.7;
+        m.envMapIntensity = 1.0;
+        injectWorldDetailShader(m, this.pbr.sharedUniforms, {
+          enablePuddles: false,
+          groundAOStrength: wallGroundAO,
+          macroVariation: 0.08,
         });
       } else if (matName.includes('stonemonument')) {
-        m.map = this.pbr.granite.map;
-        m.normalMap = this.pbr.granite.normalMap;
-        m.normalScale = new THREE.Vector2(1.1, 1.1);
-        m.roughnessMap = this.pbr.granite.roughnessMap;
-        m.color.setHex(0xf5f2ec);
-        m.roughness = 0.8;
+        m.map = this.gpuPbr.concrete.map;
+        m.normalMap = this.gpuPbr.concrete.normalMap;
+        m.normalScale = new THREE.Vector2(1.05, 1.05);
+        m.roughnessMap = this.gpuPbr.concrete.roughnessMap;
+        m.roughness = 0.82;
+        m.envMapIntensity = 0.95;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
-          enablePuddles: true,
-          groundAOStrength: 0.36,
-          macroVariation: 0.14,
+          enablePuddles: false,
+          groundAOStrength: wallGroundAO,
+          macroVariation: 0.08,
         });
-      } else if (matName.includes('windowglass')) {
+      } else if (matName.includes('windowglass') || matName.includes('curtainglass')) {
         m.map = this.pbr.windowPane.map;
         m.normalMap = this.pbr.windowPane.normalMap;
-        m.normalScale = new THREE.Vector2(0.85, 0.85);
+        m.normalScale = new THREE.Vector2(0.75, 0.75);
         m.roughnessMap = this.pbr.windowPane.roughnessMap;
-        m.color.setHex(0xffffff);
-        m.metalness = 0.25;
-        m.roughness = 0.14;
-        m.envMapIntensity = 1.7;
+        if (matName.includes('windowglass')) {
+          m.color.setHex(0xffffff);
+        }
+        m.metalness = matName.includes('curtainglass') ? 0.34 : 0.25;
+        m.roughness = matName.includes('curtainglass') ? 0.1 : 0.14;
+        m.envMapIntensity = matName.includes('curtainglass') ? 1.95 : 1.7;
         this.windowMaterials.push(m);
+      } else if (matName.includes('solarpanel')) {
+        m.roughness = 0.18;
+        m.metalness = 0.38;
+        m.envMapIntensity = 1.75;
+      } else if (
+        matName.includes('flag') ||
+        matName.includes('couplet') ||
+        matName.includes('linewhite') ||
+        matName.includes('lineyellow') ||
+        matName.includes('matblue') ||
+        matName.includes('corridordark')
+      ) {
+        // 彩旗、喜庆对联、交通/跑道标线、跳高海绵垫、外廊深暗内影墙保持纯正原色
+        m.roughness = matName.includes('corridordark') ? 0.94 : 0.72;
+        m.envMapIntensity = 0.6;
+      } else if (
+        matName.includes('stainless') ||
+        matName.includes('metalpole') ||
+        matName.includes('roofblue') ||
+        matName.includes('domewhite') ||
+        matName.includes('marblewhite')
+      ) {
+        // 金属构架、主席台亮蓝飞翼大雨棚、天文台圆顶与汉白玉雕塑保留细腻光泽与原色
+        m.envMapIntensity = matName.includes('stainless') ? 1.65 : 1.25;
       } else if (matName.includes('lampglow')) {
         this.lampGlowMaterials.push(m);
       } else if (matName.includes('pondwater')) {
@@ -314,17 +504,17 @@ export class CampusBuilder {
       } else if (matName.includes('gold')) {
         m.envMapIntensity = 1.85;
       } else {
-        // 其余教学楼外墙涂料 / 女儿墙 / 围墙 / 亭台柱
-        m.map = this.pbr.plaster.map;
-        m.normalMap = this.pbr.plaster.normalMap;
-        m.normalScale = new THREE.Vector2(0.75, 0.75);
-        m.roughnessMap = this.pbr.plaster.roughnessMap;
-        m.roughness = 0.86;
-        m.envMapIntensity = 0.82;
+        // 其余教学楼外墙涂料 / 淡蓝白瓷砖 / 暖米黄外墙 / 酒红屋檐 / 混凝土看台 / 围墙
+        m.map = this.gpuPbr.plaster.map;
+        m.normalMap = this.gpuPbr.plaster.normalMap;
+        m.normalScale = new THREE.Vector2(0.85, 0.85);
+        m.roughnessMap = this.gpuPbr.plaster.roughnessMap;
+        m.roughness = 0.85;
+        m.envMapIntensity = 0.85;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: false,
-          groundAOStrength: 0.4,
-          macroVariation: 0.12,
+          groundAOStrength: wallGroundAO,
+          macroVariation: 0.1,
         });
       }
 
@@ -432,5 +622,10 @@ export class CampusBuilder {
 
   public dispose(): void {
     this.dracoLoader.dispose();
+    this.hallFinishes?.dispose();
+  }
+
+  public updateHallReflections(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    this.hallFinishes?.updateReflection(renderer, scene, camera, this.hallInteriorFloors);
   }
 }

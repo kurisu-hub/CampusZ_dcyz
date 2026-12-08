@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type { GameMode } from '../types';
 import { AtmosphereSystem } from './AtmosphereSystem';
@@ -10,48 +9,32 @@ import { AtmosphereSystem } from './AtmosphereSystem';
 /**
  * 轻量电影感后期校色与暗角 Shader（呼应 Saltline 的暗角 + 微弱对比质感）
  */
-const CINEMATIC_GRADE_SHADER = {
-  uniforms: {
-    tDiffuse: { value: null },
-    uVignette: { value: 0.24 },
-    uContrast: { value: 1.06 },
-    uSaturation: { value: 1.08 },
-  },
-  vertexShader: /* glsl */ `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: /* glsl */ `
-    precision highp float;
-    uniform sampler2D tDiffuse;
+const CINEMATIC_GRADE = /* glsl */ `
     uniform float uVignette;
     uniform float uContrast;
     uniform float uSaturation;
-    varying vec2 vUv;
-
-    void main() {
-      vec4 tex = texture2D(tDiffuse, vUv);
-      vec3 col = tex.rgb;
+    vec3 gradeCampusColor(vec3 col, vec2 uv) {
 
       // 柔和对比度与饱和度微调
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
       col = mix(vec3(luma), col, uSaturation);
       col = (col - 0.5) * uContrast + 0.5;
+      float shadows = 1.0 - smoothstep(0.05, 0.45, luma);
+      float highlights = smoothstep(0.48, 0.90, luma);
+      col *= mix(vec3(1.0), vec3(0.90, 0.98, 1.07), shadows);
+      col *= mix(vec3(1.0), vec3(1.03, 1.0, 0.95), highlights);
       col = max(col, vec3(0.0));
 
       // 边缘柔和电影暗角
-      vec2 centered = vUv - 0.5;
+      vec2 centered = uv - 0.5;
       float distSq = dot(centered, centered);
       float vig = clamp(1.0 - distSq * uVignette * 2.4, 0.0, 1.0);
-      col *= mix(1.0, vig, 0.85);
-
-      gl_FragColor = vec4(col, tex.a);
+      return col * mix(1.0, vig, 0.85);
     }
-  `,
-};
+`;
+
+// 夜间 3D 和辉光共用约 900p 的像素预算。
+const NIGHT_PIXEL_BUDGET = 1600 * 900;
 
 /**
  * 管理 Three.js 渲染管线、AgX 电影色调映射、UnrealBloom 后处理、
@@ -65,7 +48,13 @@ export class CampusScene {
 
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
-  private readonly gradePass: ShaderPass;
+  private readonly outputPass: OutputPass;
+  private readonly viewportSize = new THREE.Vector2();
+  private readonly gradeUniforms = {
+    uVignette: { value: 0.24 },
+    uContrast: { value: 1.06 },
+    uSaturation: { value: 1.08 },
+  };
 
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly dirLight: THREE.DirectionalLight;
@@ -76,7 +65,7 @@ export class CampusScene {
   private baseNightDirIntensity = 0.42;
   private lastShadowSnapX = Infinity;
   private lastShadowSnapZ = Infinity;
-  private shadowFrameCounter = 0;
+  private directionalShadowAge = 0;
 
   constructor(container: HTMLElement) {
     this.scene = new THREE.Scene();
@@ -115,6 +104,7 @@ export class CampusScene {
     this.dirLight = new THREE.DirectionalLight(0xffebd2, 2.55);
     this.dirLight.position.set(130, 115, -155);
     this.dirLight.castShadow = true;
+    this.dirLight.shadow.autoUpdate = false;
     this.dirLight.shadow.mapSize.width = 1024;
     this.dirLight.shadow.mapSize.height = 1024;
     this.dirLight.shadow.camera.near = 8;
@@ -138,7 +128,7 @@ export class CampusScene {
     // 4. 大气天空穹顶 + PMREM 环境反射 + 黑夜路灯体积光 + 微雨
     this.atmosphere = new AtmosphereSystem(this.scene, this.renderer);
 
-    // 5. 后处理管线：RenderPass -> UnrealBloomPass -> OutputPass -> CinematicGrade
+    // 5. 在 AgX 和 sRGB 转换后直接做校色，省掉一次全屏缓冲读写。
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
@@ -150,10 +140,12 @@ export class CampusScene {
     );
     this.composer.addPass(this.bloomPass);
 
-    this.composer.addPass(new OutputPass());
-
-    this.gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
-    this.composer.addPass(this.gradePass);
+    this.outputPass = new OutputPass();
+    Object.assign(this.outputPass.uniforms, this.gradeUniforms);
+    this.outputPass.material.fragmentShader = this.outputPass.material.fragmentShader
+      .replace('#include <colorspace_pars_fragment>', '#include <colorspace_pars_fragment>\n' + CINEMATIC_GRADE)
+      .replace(/\}\s*$/, '  gl_FragColor.rgb = gradeCampusColor(gl_FragColor.rgb, vUv);\n}');
+    this.composer.addPass(this.outputPass);
 
     this.applyMode('day');
 
@@ -164,7 +156,7 @@ export class CampusScene {
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
       this.composer.setSize(w, h);
-      this.bloomPass.setSize(w, h);
+      this.updateRenderScale();
     };
     window.addEventListener('resize', this.resizeHandler);
   }
@@ -177,15 +169,15 @@ export class CampusScene {
 
     if (mode === 'day') {
       this.scene.background = null;
-      fog.color.setHex(0xcadbe8);
-      fog.density = 0.002;
+      fog.color.setHex(0xcbb9ab);
+      fog.density = 0.0036;
 
       this.hemiLight.color.setHex(0xd4ecff);
       this.hemiLight.groundColor.setHex(0x6e6452);
-      this.hemiLight.intensity = 0.62;
+      this.hemiLight.intensity = 0.52;
 
-      this.dirLight.color.setHex(0xffe6c4);
-      this.dirLight.intensity = 2.6;
+      this.dirLight.color.setHex(0xffcc9a);
+      this.dirLight.intensity = 2.95;
 
       this.fillBounceLight.color.setHex(0x9bc5e8);
       this.fillBounceLight.intensity = 0.34;
@@ -193,9 +185,9 @@ export class CampusScene {
       this.renderer.toneMappingExposure = 1.04;
       this.bloomPass.strength = 0.18;
       this.bloomPass.threshold = 0.95;
-      this.gradePass.uniforms.uVignette.value = 0.2;
-      this.gradePass.uniforms.uContrast.value = 1.06;
-      this.gradePass.uniforms.uSaturation.value = 1.08;
+      this.gradeUniforms.uVignette.value = 0.2;
+      this.gradeUniforms.uContrast.value = 1.06;
+      this.gradeUniforms.uSaturation.value = 1.08;
     } else {
       this.scene.background = null;
       fog.color.setHex(0x091426);
@@ -214,41 +206,48 @@ export class CampusScene {
       this.renderer.toneMappingExposure = 1.02;
       this.bloomPass.strength = 0.42;
       this.bloomPass.threshold = 0.78;
-      this.gradePass.uniforms.uVignette.value = 0.42;
-      this.gradePass.uniforms.uContrast.value = 1.08;
-      this.gradePass.uniforms.uSaturation.value = 1.04;
+      this.gradeUniforms.uVignette.value = 0.42;
+      this.gradeUniforms.uContrast.value = 1.08;
+      this.gradeUniforms.uSaturation.value = 1.04;
     }
 
+    this.updateRenderScale();
     this.lastShadowSnapX = Infinity;
+    this.dirLight.shadow.needsUpdate = true;
     this.renderer.shadowMap.needsUpdate = true;
   }
 
-  /**
-   * 预热编译场景内全部 WebGL 着色器，消除首次点击黑夜模式或开枪时的卡顿
-   */
-  public prewarmShaders(): void {
-    this.renderer.compile(this.scene, this.camera);
+  /** 等待当前场景材质编译完成，支持并行编译的浏览器可继续刷新启动提示。 */
+  public async prewarmShaders(): Promise<void> {
+    const previousTarget = this.renderer.getRenderTarget();
+    // 首帧先画到后处理缓冲区，按该目标编译可避免为屏幕再生成一套材质程序。
+    this.renderer.setRenderTarget(this.composer.readBuffer);
+    try {
+      await this.renderer.compileAsync(this.scene, this.camera);
+    } finally {
+      this.renderer.setRenderTarget(previousTarget);
+    }
     this.renderer.shadowMap.needsUpdate = true;
   }
 
-  /**
-   * 每帧更新阴影（按步长/隔帧按需刷新，避免每帧全量重绘阴影贴图）、大气云层、细雨与偶发远景雷光
-   */
-  public update(delta: number, playerPos: THREE.Vector3): void {
+  /** 更新天气与月光。月光和手电筒独立重绘各自的阴影贴图。 */
+  public update(
+    delta: number,
+    playerPos: THREE.Vector3,
+    flashlightShadowDirty = false,
+    hasMovingCasters = false
+  ): void {
     const lightning = this.atmosphere.update(delta, playerPos);
-
-    const sunDir =
-      this.currentMode === 'day'
-        ? this.atmosphere.daySunDir
-        : this.atmosphere.nightMoonDir;
+    const isNight = this.currentMode === 'night';
+    const sunDir = isNight ? this.atmosphere.nightMoonDir : this.atmosphere.daySunDir;
 
     const texelSize = (54 * 2) / 1024;
     const snapX = Math.round(playerPos.x / texelSize) * texelSize;
     const snapZ = Math.round(playerPos.z / texelSize) * texelSize;
 
-    const movedFar =
-      Math.abs(snapX - this.lastShadowSnapX) > 0.8 ||
-      Math.abs(snapZ - this.lastShadowSnapZ) > 0.8;
+    const recenterDistance = isNight ? 4 : 0.8;
+    const movedFar = Math.abs(snapX - this.lastShadowSnapX) > recenterDistance
+      || Math.abs(snapZ - this.lastShadowSnapZ) > recenterDistance;
 
     if (movedFar) {
       this.lastShadowSnapX = snapX;
@@ -260,16 +259,17 @@ export class CampusScene {
         snapZ + sunDir.z * 155
       );
       this.dirLight.target.updateMatrixWorld();
-      this.renderer.shadowMap.needsUpdate = true;
     }
 
-    if (this.currentMode === 'night') {
+    this.directionalShadowAge += delta;
+    const directionalDirty = movedFar || (isNight && hasMovingCasters && this.directionalShadowAge >= 0.3);
+    if (directionalDirty) {
+      this.directionalShadowAge = 0;
+      this.dirLight.shadow.needsUpdate = true;
+    }
+    if (flashlightShadowDirty || directionalDirty) this.renderer.shadowMap.needsUpdate = true;
+    if (isNight) {
       this.dirLight.intensity = this.baseNightDirIntensity + lightning * 1.15;
-      // 黑夜手电筒动态阴影每 2 帧刷新一次，兼顾实时动态感与高帧率
-      this.shadowFrameCounter = (this.shadowFrameCounter + 1) % 2;
-      if (this.shadowFrameCounter === 0) {
-        this.renderer.shadowMap.needsUpdate = true;
-      }
     }
   }
 
@@ -277,9 +277,34 @@ export class CampusScene {
     this.composer.render();
   }
 
+  public getRenderResolution(): [number, number] {
+    const target = this.composer.readBuffer;
+    return [Math.floor(target.width), Math.floor(target.height)];
+  }
+
+  /** 按窗口宽高比限制夜间离屏渲染像素，最终输出继续由原画布承担。 */
+  private updateRenderScale(): void {
+    const { x, y } = this.renderer.getSize(this.viewportSize);
+    const pixelRatio = this.renderer.getPixelRatio();
+    const scale = this.currentMode === 'night'
+      ? Math.min(pixelRatio, Math.sqrt(NIGHT_PIXEL_BUDGET / Math.max(1, x * y)))
+      : pixelRatio;
+    this.composer.setPixelRatio(scale);
+  }
+
+  /** 在启动遮罩后绘制预热对象，并标记下次渲染重新生成主阴影。 */
+  public renderWarmup(playerPos: THREE.Vector3): void {
+    this.update(0, playerPos);
+    this.render();
+    this.dirLight.shadow.needsUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
   public dispose(): void {
     window.removeEventListener('resize', this.resizeHandler);
     this.atmosphere.dispose();
+    this.bloomPass.dispose();
+    this.outputPass.dispose();
     this.composer.dispose();
     this.renderer.dispose();
   }

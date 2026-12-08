@@ -338,6 +338,17 @@ body,
   backdrop-filter: blur(8px);
 }
 
+.startup-overlay {
+  z-index: 20;
+  color: #f4f7fb;
+  background: #050a18;
+  backdrop-filter: none;
+}
+
+.startup-overlay[hidden] {
+  display: none;
+}
+
 .hud-modal-card {
   width: min(460px, calc(100vw - 36px));
   padding: 28px 30px;

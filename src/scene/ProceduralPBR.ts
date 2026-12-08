@@ -281,8 +281,8 @@ export function injectWorldDetailShader(
       );
   };
 
-  material.customProgramCacheKey = () =>
-    `campus-world-detail-${enablePuddles ? 1 : 0}-${groundAOStrength.toFixed(2)}-${macroVariation.toFixed(2)}`;
+  // 材质差异已由各自的 uniform 保存，同一段 GLSL 可复用编译结果。
+  material.customProgramCacheKey = () => 'campus-world-detail';
 }
 
 /**
@@ -309,6 +309,7 @@ export class ProceduralPBR {
   public readonly grassTuftMap: THREE.CanvasTexture;
   public readonly mottoPlaqueMap: THREE.CanvasTexture;
   public readonly gateSignMap: THREE.CanvasTexture;
+  public readonly mainBannerMap: THREE.CanvasTexture;
   public readonly flagMap: THREE.CanvasTexture;
 
   private readonly disposables: THREE.Texture[] = [];
@@ -330,6 +331,7 @@ export class ProceduralPBR {
     this.grassTuftMap = this.buildGrassTuftTexture(256);
     this.mottoPlaqueMap = this.buildMottoPlaqueTexture();
     this.gateSignMap = this.buildGateSignTexture();
+    this.mainBannerMap = this.buildMainBannerTexture();
     this.flagMap = this.buildFlagTexture();
   }
 
@@ -476,10 +478,11 @@ export class ProceduralPBR {
         const blade = tileableFbm(u, v, 54, 3, 97);
         const micro = hash2(x, y, 103);
 
-        const dryMix = Math.max(0, Math.min(1, (clump - 0.56) * 2.2));
-        const r = 62 + blade * 34 + dryMix * 36 + (micro - 0.5) * 14;
-        const g = 102 + blade * 46 - dryMix * 10 + (micro - 0.5) * 18;
-        const b = 45 + blade * 18 + dryMix * 8 + (micro - 0.5) * 10;
+        // 草坪底色使用较柔和的深浅变化，让近处的明暗主要来自立体草叶。
+        const dryMix = Math.max(0, Math.min(1, (clump - 0.54) * 1.8));
+        const r = 50 + clump * 22 + blade * 8 + dryMix * 16 + (micro - 0.5) * 5;
+        const g = 75 + clump * 29 + blade * 12 - dryMix * 4 + (micro - 0.5) * 6;
+        const b = 41 + clump * 13 + blade * 5 + dryMix * 5 + (micro - 0.5) * 4;
 
         const idx = (y * size + x) * 4;
         cImg.data[idx] = Math.max(0, Math.min(255, r));
@@ -498,7 +501,7 @@ export class ProceduralPBR {
 
     return this.trackSet({
       map: finalizeTexture(colorCanvas, true, this.anisotropy),
-      normalMap: heightFieldToNormalTexture(heights, size, 2.6, this.anisotropy),
+      normalMap: heightFieldToNormalTexture(heights, size, 0.72, this.anisotropy),
       roughnessMap: finalizeTexture(roughCanvas, false, this.anisotropy),
     });
   }
@@ -995,33 +998,82 @@ export class ProceduralPBR {
     return tex;
   }
 
-  /** 14. 正大门金色校名牌匾贴图 */
+  /** 14. 正大门白色干挂花岗岩校名贴图（按实景图一：白底石缝 + 红色行书「常德市鼎城区第一中学」） */
   private buildGateSignTexture(): THREE.CanvasTexture {
     const canvas = document.createElement('canvas');
-    canvas.width = 1024;
+    canvas.width = 1536;
     canvas.height = 192;
     const ctx = canvas.getContext('2d')!;
 
-    ctx.fillStyle = '#6f231d';
+    // 浅灰白干挂花岗岩底色 + 细腻石材颗粒
+    ctx.fillStyle = '#e6eaef';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < 4500; i++) {
+      const x = (hash2(i, 1, 809) * canvas.width) | 0;
+      const y = (hash2(i, 2, 811) * canvas.height) | 0;
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(90,98,108,0.08)' : 'rgba(255,255,255,0.16)';
+      ctx.fillRect(x, y, 2, 2);
+    }
 
-    ctx.strokeStyle = '#e5bd5c';
-    ctx.lineWidth = 6;
-    ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
+    // 干挂石材拼缝线
+    ctx.strokeStyle = 'rgba(110, 118, 128, 0.28)';
+    ctx.lineWidth = 2;
+    for (let gx = 192; gx < canvas.width; gx += 192) {
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, canvas.height);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(0, canvas.height * 0.5);
+    ctx.lineTo(canvas.width, canvas.height * 0.5);
+    ctx.stroke();
 
-    ctx.font = 'bold 78px "KaiTi", "STKaiti", "SimSun", "Microsoft YaHei", serif';
+    // 红色立体行书大字「常德市鼎城区第一中学」
+    ctx.font = 'bold 96px "KaiTi", "STKaiti", "FangSong", "SimSun", serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    ctx.fillStyle = 'rgba(0,0,0,0.4)';
-    ctx.fillText('母 校 欢 迎 你', canvas.width / 2 + 3, canvas.height / 2 + 3);
+    const title = '常 德 市 鼎 城 区 第 一 中 学';
+    ctx.fillStyle = 'rgba(42, 14, 14, 0.32)';
+    ctx.fillText(title, canvas.width / 2 + 4, canvas.height / 2 + 5);
 
-    const gold = ctx.createLinearGradient(0, 40, 0, 150);
-    gold.addColorStop(0, '#fff0b3');
-    gold.addColorStop(0.5, '#f0be4f');
-    gold.addColorStop(1, '#c98e25');
-    ctx.fillStyle = gold;
-    ctx.fillText('母 校 欢 迎 你', canvas.width / 2, canvas.height / 2);
+    const redGrad = ctx.createLinearGradient(0, 36, 0, 156);
+    redGrad.addColorStop(0, '#c42422');
+    redGrad.addColorStop(0.55, '#9f1918');
+    redGrad.addColorStop(1, '#781010');
+    ctx.fillStyle = redGrad;
+    ctx.fillText(title, canvas.width / 2, canvas.height / 2);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.flipY = false;
+    tex.anisotropy = this.anisotropy;
+    tex.needsUpdate = true;
+    this.disposables.push(tex);
+    return tex;
+  }
+
+  /** 14B. 主教学楼门厅红底金字标语横幅（按实景图二） */
+  private buildMainBannerTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d')!;
+
+    ctx.fillStyle = '#9c1c1a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = '#e5bd5c';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(8, 8, canvas.width - 16, canvas.height - 16);
+
+    ctx.font = 'bold 58px "SimHei", "Microsoft YaHei", "KaiTi", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillText('办  人  民  满  意  教  育', canvas.width / 2 + 2, canvas.height / 2 + 3);
+    ctx.fillStyle = '#ffe58f';
+    ctx.fillText('办  人  民  满  意  教  育', canvas.width / 2, canvas.height / 2);
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;

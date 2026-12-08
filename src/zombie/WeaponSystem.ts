@@ -29,6 +29,7 @@ export class WeaponSystem {
 
   // 第一人称简易武器模型与枪口闪光
   private readonly weaponGroup = new THREE.Group();
+  private readonly weaponVisuals = new THREE.Group();
   private readonly muzzleFlashMesh: THREE.Mesh;
   private readonly muzzleLight: THREE.PointLight;
   private readonly baseWeaponPos = new THREE.Vector3(0.28, -0.26, -0.52);
@@ -54,6 +55,7 @@ export class WeaponSystem {
 
     // 构建战术手枪/微冲第一人称模型（深色哑光金属滑套 + 握把 + 战术导轨手电 + 夜光瞄具）
     this.weaponGroup.position.copy(this.baseWeaponPos);
+    this.weaponGroup.add(this.weaponVisuals);
 
     const slideMat = new THREE.MeshStandardMaterial({
       color: 0x1e232b,
@@ -75,18 +77,18 @@ export class WeaponSystem {
     // 上滑套（细长利落，不再是粗大方块）
     const slide = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.062, 0.34), slideMat);
     slide.position.set(0, 0.015, 0);
-    this.weaponGroup.add(slide);
+    this.weaponVisuals.add(slide);
 
     // 下机匣与战术导轨
     const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.036, 0.29), frameMat);
     frame.position.set(0, -0.028, 0.01);
-    this.weaponGroup.add(frame);
+    this.weaponVisuals.add(frame);
 
     // 倾斜握把
     const grip = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.13, 0.068), frameMat);
     grip.position.set(0, -0.095, 0.11);
     grip.rotation.x = 0.26;
-    this.weaponGroup.add(grip);
+    this.weaponVisuals.add(grip);
 
     // 枪管与消焰制退器
     const barrel = new THREE.Mesh(
@@ -95,7 +97,7 @@ export class WeaponSystem {
     );
     barrel.rotation.x = Math.PI / 2;
     barrel.position.set(0, 0.015, -0.22);
-    this.weaponGroup.add(barrel);
+    this.weaponVisuals.add(barrel);
 
     // 枪管下方挂装战术强光灯筒
     const tacLight = new THREE.Mesh(
@@ -104,18 +106,18 @@ export class WeaponSystem {
     );
     tacLight.rotation.x = Math.PI / 2;
     tacLight.position.set(0, -0.028, -0.14);
-    this.weaponGroup.add(tacLight);
+    this.weaponVisuals.add(tacLight);
 
     // 三点式氚光夜视准星（微弱绿光辅助瞄准）
     const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.014, 0.012), sightMat);
     frontSight.position.set(0, 0.052, -0.15);
-    this.weaponGroup.add(frontSight);
+    this.weaponVisuals.add(frontSight);
     const rearSightL = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.012, 0.012), sightMat);
     rearSightL.position.set(-0.014, 0.05, 0.14);
-    this.weaponGroup.add(rearSightL);
+    this.weaponVisuals.add(rearSightL);
     const rearSightR = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.012, 0.012), sightMat);
     rearSightR.position.set(0.014, 0.05, 0.14);
-    this.weaponGroup.add(rearSightR);
+    this.weaponVisuals.add(rearSightR);
 
     // 枪口闪光特效（火焰星芒占位 + 动态点光源）
     const flashGeo = new THREE.OctahedronGeometry(0.09, 0);
@@ -127,15 +129,15 @@ export class WeaponSystem {
     this.muzzleFlashMesh = new THREE.Mesh(flashGeo, flashMat);
     this.muzzleFlashMesh.position.set(0, 0.02, -0.44);
     this.muzzleFlashMesh.visible = false;
-    this.weaponGroup.add(this.muzzleFlashMesh);
+    this.weaponVisuals.add(this.muzzleFlashMesh);
 
-    // 枪口闪光点光源保持常驻 visible=true（通过 intensity=0/18 开关），消除首枪开火 Shader 重编译卡顿
+    // 枪口灯挂在始终可见的父组，昼夜只切换枪模和灯光强度，保持着色器的光源数量一致。
     this.muzzleLight = new THREE.PointLight(0xffb703, 0, 12, 2);
     this.muzzleLight.position.set(0, 0.05, -0.5);
     this.muzzleLight.visible = true;
     this.weaponGroup.add(this.muzzleLight);
 
-    this.weaponGroup.visible = false;
+    this.weaponVisuals.visible = false;
     this.camera.add(this.weaponGroup);
 
     this.onMouseDownHandler = (e: MouseEvent) => {
@@ -152,7 +154,7 @@ export class WeaponSystem {
 
   public setMode(mode: GameMode): void {
     this.mode = mode;
-    this.weaponGroup.visible = mode === 'night';
+    this.weaponVisuals.visible = mode === 'night';
     if (mode !== 'night') {
       this.muzzleFlashMesh.visible = false;
       this.muzzleLight.intensity = 0;

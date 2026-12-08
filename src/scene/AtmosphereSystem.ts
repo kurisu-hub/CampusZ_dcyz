@@ -185,7 +185,7 @@ export class AtmosphereSystem {
   private lightningCountdown = 11.0;
   private lightningStrength = 0;
 
-  public readonly daySunDir = new THREE.Vector3(0.55, 0.42, -0.72).normalize();
+  public readonly daySunDir = new THREE.Vector3(-0.89, 0.32, 0.30).normalize();
   public readonly nightMoonDir = new THREE.Vector3(-0.48, 0.55, -0.68).normalize();
 
   constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
@@ -201,7 +201,7 @@ export class AtmosphereSystem {
       uniforms: {
         uSunDir: { value: this.daySunDir.clone() },
         uZenithColor: { value: new THREE.Color(0x1f5ea8) },
-        uMidColor: { value: new THREE.Color(0x78b7df) },
+        uMidColor: { value: new THREE.Color(0x87a4ba) },
         uHorizonColor: { value: new THREE.Color(0xf6d8b4) },
         uSunColor: { value: new THREE.Color(0xffdfa8) },
         uTime: { value: 0 },
@@ -342,9 +342,9 @@ export class AtmosphereSystem {
     if (mode === 'day') {
       this.skyMat.uniforms.uSunDir.value.copy(this.daySunDir);
       this.skyMat.uniforms.uZenithColor.value.setHex(0x1f5ea8);
-      this.skyMat.uniforms.uMidColor.value.setHex(0x78b7df);
-      this.skyMat.uniforms.uHorizonColor.value.setHex(0xf3d9bc);
-      this.skyMat.uniforms.uSunColor.value.setHex(0xffdfa6);
+      this.skyMat.uniforms.uMidColor.value.setHex(0x87a4ba);
+      this.skyMat.uniforms.uHorizonColor.value.setHex(0xf3bd91);
+      this.skyMat.uniforms.uSunColor.value.setHex(0xffc185);
       this.skyMat.uniforms.uNightFactor.value = 0.0;
       this.skyMat.uniforms.uLightning.value = 0.0;
     } else {

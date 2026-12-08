@@ -2,9 +2,10 @@ import * as THREE from 'three';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 import { CAMPUS_CONFIG, PLAYER_CONFIG } from '../config';
 import type { ColliderBox, GameMode } from '../types';
+import { CampusCollision, MAX_STEP_HEIGHT } from './CampusCollision';
 
 export interface PlayerCallbacks {
-  onLock: () => void;
+  onLock: (usesDragLook: boolean) => void;
   onUnlock: () => void;
   onToggleModeKey: () => void;
   onToggleFlashlight?: (isOn: boolean) => void;
@@ -23,7 +24,7 @@ export class PlayerController {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly callbacks: PlayerCallbacks;
 
-  private colliders: ColliderBox[] = [];
+  private collision = new CampusCollision([]);
   private readonly keys = new Set<string>();
 
   private verticalVelocity = 0;
@@ -38,15 +39,16 @@ export class PlayerController {
   private readonly flashlightBeamCone: THREE.Mesh;
   private readonly nightNearLight: THREE.PointLight;
   private flashlightDesiredOn = true;
+  private flashlightShadowAge = 0;
+  private flashlightShadowDirty = true;
+  private readonly lastFlashlightShadowPosition = new THREE.Vector3();
+  private readonly lastFlashlightShadowRotation = new THREE.Quaternion();
   private currentMode: GameMode = 'day';
 
   // 复用的临时向量，避免每帧分配垃圾对象
   private readonly forward = new THREE.Vector3();
   private readonly right = new THREE.Vector3();
   private readonly moveDir = new THREE.Vector3();
-  private readonly tempPlayerBox = new THREE.Box3();
-  private readonly tempMin = new THREE.Vector3();
-  private readonly tempMax = new THREE.Vector3();
 
   private readonly onKeyDownHandler: (e: KeyboardEvent) => void;
   private readonly onKeyUpHandler: (e: KeyboardEvent) => void;
@@ -57,6 +59,7 @@ export class PlayerController {
   private readonly domElement: HTMLElement;
 
   // 当浏览器/内嵌网页禁用 Pointer Lock 时，自动启用平滑拖拽视角降级模式
+  private pointerLockPending = false;
   private fallbackActive = false;
   private isDraggingView = false;
   private lastMouseX = 0;
@@ -74,8 +77,9 @@ export class PlayerController {
     this.controls = new PointerLockControls(camera, domElement);
 
     this.controls.addEventListener('lock', () => {
+      this.pointerLockPending = false;
       this.fallbackActive = false;
-      this.callbacks.onLock();
+      this.callbacks.onLock(false);
     });
 
     this.controls.addEventListener('unlock', () => {
@@ -86,7 +90,7 @@ export class PlayerController {
     });
 
     this.onPointerLockErrorHandler = () => {
-      this.activateFallbackLook();
+      if (this.pointerLockPending) this.activateFallbackLook();
     };
     document.addEventListener('pointerlockerror', this.onPointerLockErrorHandler);
 
@@ -127,6 +131,9 @@ export class PlayerController {
     this.flashlight.shadow.camera.near = 0.4;
     this.flashlight.shadow.camera.far = 65;
     this.flashlight.shadow.bias = -0.0005;
+    this.flashlight.shadow.autoUpdate = false;
+    // 启动时初始化阴影贴图，进入夜晚后再由手电筒自己的刷新节奏更新。
+    this.flashlight.shadow.needsUpdate = true;
 
     this.flashlightTarget = new THREE.Object3D();
     this.flashlightTarget.position.set(0, -0.04, -12);
@@ -191,7 +198,7 @@ export class PlayerController {
   }
 
   public setColliders(colliders: ColliderBox[]): void {
-    this.colliders = colliders;
+    this.collision = new CampusCollision(colliders);
   }
 
   public get isLocked(): boolean {
@@ -202,29 +209,50 @@ export class PlayerController {
     return this.currentMode === 'night' && this.flashlightDesiredOn;
   }
 
+  /** 视角移动或有动态遮挡时，以最多每秒 24 次的频率刷新手电筒阴影。 */
+  public scheduleFlashlightShadow(delta: number, hasMovingCasters: boolean): boolean {
+    if (!this.isFlashlightActive) return false;
+    this.flashlightShadowAge += delta;
+    const moved = this.camera.position.distanceToSquared(this.lastFlashlightShadowPosition) > 0.0225
+      || Math.abs(this.camera.quaternion.dot(this.lastFlashlightShadowRotation)) < 0.9999;
+    if (!this.flashlightShadowDirty
+      && (this.flashlightShadowAge < 1 / 24 || (!moved && !hasMovingCasters))) return false;
+
+    this.lastFlashlightShadowPosition.copy(this.camera.position);
+    this.lastFlashlightShadowRotation.copy(this.camera.quaternion);
+    this.flashlightShadowDirty = false;
+    this.flashlightShadowAge = 0;
+    this.flashlight.shadow.needsUpdate = true;
+    return true;
+  }
+
   public get position(): THREE.Vector3 {
     return this.camera.position;
   }
 
+  /** 请求锁定光标，API 缺失或请求被拒绝时立即改用拖拽视角。 */
   public lock(): void {
-    if (this.controls.isLocked || this.fallbackActive) return;
-    try {
-      const maybePromise = this.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(() => {
-          this.activateFallbackLook();
-        });
-      }
-    } catch {
+    if (this.isLocked || this.pointerLockPending) return;
+    if (typeof this.domElement.requestPointerLock !== 'function') {
       this.activateFallbackLook();
+      return;
+    }
+
+    this.pointerLockPending = true;
+    try {
+      // 较旧的浏览器返回 void，失败时由 pointerlockerror 处理。
+      void this.domElement.requestPointerLock()?.catch(this.onPointerLockErrorHandler);
+    } catch {
+      this.onPointerLockErrorHandler();
     }
   }
 
   private activateFallbackLook(): void {
     if (this.fallbackActive) return;
+    this.pointerLockPending = false;
     this.fallbackActive = true;
     this.isDraggingView = false;
-    this.callbacks.onLock();
+    this.callbacks.onLock(true);
   }
 
   public unlock(): void {
@@ -297,17 +325,7 @@ export class PlayerController {
       this.moveWithCollision(this.moveDir.x, this.moveDir.z);
     }
 
-    // 跳跃与重力更新
-    if (!this.isGrounded || this.verticalVelocity !== 0) {
-      this.verticalVelocity -= PLAYER_CONFIG.GRAVITY * dt;
-      this.camera.position.y += this.verticalVelocity * dt;
-
-      if (this.camera.position.y <= PLAYER_CONFIG.EYE_HEIGHT) {
-        this.camera.position.y = PLAYER_CONFIG.EYE_HEIGHT;
-        this.verticalVelocity = 0;
-        this.isGrounded = true;
-      }
-    }
+    this.updateHeight(dt);
   }
 
   private moveWithCollision(dx: number, dz: number): void {
@@ -316,34 +334,67 @@ export class PlayerController {
     const limitZ = CAMPUS_CONFIG.HALF_WORLD_Z - 1.0;
 
     // 分别检测 X 轴与 Z 轴移动，实现贴墙顺滑滑动而不卡死
-    const nextX = THREE.MathUtils.clamp(pos.x + dx, -limitX, limitX);
-    if (!this.collidesAt(nextX, pos.y, pos.z)) {
-      pos.x = nextX;
+    if (dx !== 0) {
+      this.tryHorizontalMove(THREE.MathUtils.clamp(pos.x + dx, -limitX, limitX), pos.z);
     }
-
-    const nextZ = THREE.MathUtils.clamp(pos.z + dz, -limitZ, limitZ);
-    if (!this.collidesAt(pos.x, pos.y, nextZ)) {
-      pos.z = nextZ;
+    if (dz !== 0) {
+      this.tryHorizontalMove(pos.x, THREE.MathUtils.clamp(pos.z + dz, -limitZ, limitZ));
     }
   }
 
-  private collidesAt(x: number, eyeY: number, z: number): boolean {
-    const r = PLAYER_CONFIG.RADIUS;
-    const feetY = eyeY - PLAYER_CONFIG.EYE_HEIGHT;
-
-    this.tempMin.set(x - r, feetY + 0.1, z - r);
-    this.tempMax.set(x + r, feetY + PLAYER_CONFIG.BODY_HEIGHT, z + r);
-    this.tempPlayerBox.set(this.tempMin, this.tempMax);
-
-    for (let i = 0; i < this.colliders.length; i++) {
-      if (this.tempPlayerBox.intersectsBox(this.colliders[i].box)) {
-        return true;
-      }
+  /** 落地时先尝试迈上相邻踏面，再检查新高度是否会顶到墙或天花板。 */
+  private tryHorizontalMove(x: number, z: number): void {
+    const pos = this.camera.position;
+    let feet = pos.y - PLAYER_CONFIG.EYE_HEIGHT;
+    if (this.isGrounded) {
+      const step = this.collision.groundAt(x, z, feet + MAX_STEP_HEIGHT, PLAYER_CONFIG.RADIUS);
+      feet = Math.max(feet, step);
     }
-    return false;
+    if (!this.collision.isBlocked(x, z, feet, PLAYER_CONFIG.RADIUS, PLAYER_CONFIG.BODY_HEIGHT)) {
+      pos.set(x, feet + PLAYER_CONFIG.EYE_HEIGHT, z);
+    }
+  }
+
+  /** 跳跃和走下台阶都用当前脚下的楼板高度落地，上升时检测顶面。 */
+  private updateHeight(dt: number): void {
+    const pos = this.camera.position;
+    const feet = pos.y - PLAYER_CONFIG.EYE_HEIGHT;
+    const radius = PLAYER_CONFIG.RADIUS;
+    const ground = this.collision.groundAt(pos.x, pos.z, feet + 0.02, radius);
+    if (this.verticalVelocity <= 0 && feet <= ground + 0.02) {
+      pos.y = ground + PLAYER_CONFIG.EYE_HEIGHT;
+      this.verticalVelocity = 0;
+      this.isGrounded = true;
+      return;
+    }
+
+    let next = feet + this.verticalVelocity * dt - 0.5 * PLAYER_CONFIG.GRAVITY * dt * dt;
+    this.verticalVelocity -= PLAYER_CONFIG.GRAVITY * dt;
+    this.isGrounded = false;
+    if (next > feet) {
+      const body = PLAYER_CONFIG.BODY_HEIGHT;
+      const ceiling = this.collision.ceilingAt(pos.x, pos.z, feet + body, next + body, radius);
+      if (Number.isFinite(ceiling)) {
+        next = Math.max(feet, ceiling - body);
+        this.verticalVelocity = 0;
+      }
+    } else if (next <= ground) {
+      next = ground;
+      this.verticalVelocity = 0;
+      this.isGrounded = true;
+    }
+    pos.y = next + PLAYER_CONFIG.EYE_HEIGHT;
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
+    if (e.code === 'Space' && this.isLocked) {
+      e.preventDefault();
+      if (!e.repeat && this.isGrounded) {
+        this.verticalVelocity = PLAYER_CONFIG.JUMP_SPEED;
+        this.isGrounded = false;
+      }
+      return;
+    }
     if (e.repeat) return;
 
     // 按 M 键随时切换白天/黑夜模式
@@ -370,10 +421,6 @@ export class PlayerController {
 
     this.keys.add(e.code);
 
-    if (e.code === 'Space' && this.isGrounded) {
-      this.verticalVelocity = PLAYER_CONFIG.JUMP_SPEED;
-      this.isGrounded = false;
-    }
   }
 
   private handleKeyUp(e: KeyboardEvent): void {
@@ -383,6 +430,7 @@ export class PlayerController {
   private updateFlashlightState(): void {
     const isNight = this.currentMode === 'night';
     const showBeam = isNight && this.flashlightDesiredOn;
+    if (showBeam && this.flashlight.intensity === 0) this.flashlightShadowDirty = true;
     this.flashlight.intensity = showBeam ? 145 : 0;
     this.flashlightBeamCone.visible = showBeam;
     this.nightNearLight.intensity = isNight ? 2.2 : 0;

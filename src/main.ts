@@ -1,9 +1,12 @@
-import './style.css';
 import * as THREE from 'three';
-import { MEMORY_POINTS } from './config';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { CAMPUS_CONFIG, MEMORY_POINTS } from './config';
 import { CampusScene } from './scene/CampusScene';
 import { ProceduralPBR } from './scene/ProceduralPBR';
+import { GpuPBRGenerator } from './scene/GpuPBRGenerator';
 import { CampusBuilder } from './scene/CampusBuilder';
+import { MainGateBuilder } from './scene/MainGateBuilder';
 import { VegetationSystem } from './scene/VegetationSystem';
 import { MemoryPoints } from './scene/MemoryPoints';
 import { PlayerController } from './player/PlayerController';
@@ -11,7 +14,20 @@ import { ZombieManager } from './zombie/ZombieManager';
 import { WeaponSystem } from './zombie/WeaponSystem';
 import { SoundEffects } from './zombie/SoundEffects';
 import { HudManager } from './ui/HudManager';
+import { FrameDiagnostics } from './FrameDiagnostics';
 import type { GameMode, MemoryPointData } from './types';
+
+const startupOverlay = document.getElementById('startup-overlay');
+const startupStatus = document.getElementById('startup-status');
+const startupRetry = document.getElementById('startup-retry');
+
+/** 在初始化纹理或首次渲染前留出一帧，让浏览器先显示当前阶段。 */
+async function reportStartup(message: string): Promise<void> {
+  if (startupStatus) startupStatus.textContent = message;
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
+}
 
 async function bootstrap(): Promise<void> {
   const canvasContainer = document.getElementById('canvas-container');
@@ -25,11 +41,13 @@ async function bootstrap(): Promise<void> {
   let isGameOver = false;
   let activeMemory: MemoryPointData | null = null;
 
+  await reportStartup('正在准备 3D 渲染和校园材质…');
   // 1. 初始化场景、相机、AgX 渲染管线与大气天空
   const campusScene = new CampusScene(canvasContainer);
 
-  // 2. 初始化全套程序化 512x512 PBR 纹理库与雨夜湿滑/积水着⾊器参数
+  // 2. 初始化全套程序化 PBR 纹理库 + Saltline 同款 GPU 1024x1024 GLSL 纹理烘焙器
   const pbr = new ProceduralPBR(campusScene.renderer);
+  const gpuPbr = new GpuPBRGenerator(campusScene.renderer);
 
   // 3. Web Audio 战斗音效器
   const sfx = new SoundEffects();
@@ -54,16 +72,32 @@ async function bootstrap(): Promise<void> {
     syncHud();
   });
 
-  // 5. 并行加载校园建筑模型（自动注入 PBR 贴图与世界 UV）与骨骼动画僵尸模型
-  const campusBuilder = new CampusBuilder(pbr);
-  const [buildResult, zombieModelResult] = await Promise.all([
+  await reportStartup('正在加载校园建筑和角色…');
+  // 5. 并行加载校园建筑模型（自动注入 GPU 1024px PBR 贴图与世界 UV）与骨骼动画僵尸模型
+  const campusBuilder = new CampusBuilder(pbr, gpuPbr);
+  const gateDecoder = new DRACOLoader().setDecoderPath(CAMPUS_CONFIG.DRACO_DECODER_PATH);
+  const gateLoader = new GLTFLoader().setDRACOLoader(gateDecoder);
+  const [buildResult, zombieModelResult, gateModel] = await Promise.all([
     campusBuilder.buildCampus(campusScene.scene),
     zombieManager.preloadModel(),
+    gateLoader.loadAsync('/models/south-gate.glb')
+      .then((gltf) => gltf.scene)
+      .catch((err) => {
+        console.warn('[MainGate] 独立门体加载失败，使用原有程序化校门。', err);
+        return undefined;
+      })
+      .finally(() => gateDecoder.dispose()),
   ]);
-  zombieManager.setColliders(buildResult.colliders);
+
+  // 5B. 构建 Saltline 级高精度微缩拼装常德市鼎城区第一中学南正大门标杆区域
+  const mainGate = new MainGateBuilder(campusScene.scene, pbr, gpuPbr, gateModel);
+  const allColliders = [...buildResult.colliders, ...mainGate.colliders];
+  const allEnvironmentMeshes = [...buildResult.environmentMeshes, ...mainGate.meshes];
+
+  zombieManager.setColliders(allColliders);
 
   // 6. 构建高精分枝树林、摇曳草丛与随风飘扬的布料校旗
-  const vegetation = new VegetationSystem(campusScene.scene, pbr);
+  const vegetation = new VegetationSystem(campusScene.scene, pbr, allEnvironmentMeshes);
 
   // 7. 白天回忆打卡点
   const memoryPoints = new MemoryPoints(campusScene.scene, MEMORY_POINTS);
@@ -73,10 +107,13 @@ async function bootstrap(): Promise<void> {
     campusScene.camera,
     campusScene.renderer.domElement,
     {
-      onLock: () => {
+      onLock: (usesDragLook) => {
         if (!isGameOver) {
           isPaused = false;
           syncHud();
+          if (usesDragLook) {
+            hud.showToast('按住鼠标左键拖动视角，WASD 移动，ESC 打开菜单。', 4200);
+          }
         }
       },
       onUnlock: () => {
@@ -96,7 +133,7 @@ async function bootstrap(): Promise<void> {
       },
     }
   );
-  player.setColliders(buildResult.colliders);
+  player.setColliders(allColliders);
 
   // 9. 黑夜射击系统（含 Web Audio 枪声/命中音效 & 爆头检测）
   const weaponSystem = new WeaponSystem(campusScene.camera, zombieManager, sfx, {
@@ -108,7 +145,7 @@ async function bootstrap(): Promise<void> {
       syncHud();
     },
   });
-  weaponSystem.setEnvironmentMeshes(buildResult.environmentMeshes);
+  weaponSystem.setEnvironmentMeshes(allEnvironmentMeshes);
 
   // 10. HUD 界面
   hud = new HudManager(hudRoot, {
@@ -129,6 +166,7 @@ async function bootstrap(): Promise<void> {
     currentMode = mode;
     campusScene.applyMode(mode);
     campusBuilder.applyModeVisuals(mode);
+    mainGate.applyMode(mode);
     vegetation.setMode(mode);
     memoryPoints.setMode(mode);
     player.setMode(mode);
@@ -181,9 +219,21 @@ async function bootstrap(): Promise<void> {
     });
   }
 
-  // 初始模式应用与全场景着色器预热（消除首次切换黑夜模式卡顿）
+  // 第一帧至少成功提交后才显示「开始探索」，避免用户在渲染阻塞时点到按钮。
   applyMode('day');
-  campusScene.prewarmShaders();
+  await reportStartup('正在预热昼夜画面和角色，首次打开可能较慢…');
+  sfx.prepare();
+  const warmupPosition = campusScene.camera.getWorldDirection(new THREE.Vector3())
+    .multiplyScalar(5).add(player.position);
+  const removeZombieWarmup = zombieManager.addRenderWarmup(warmupPosition);
+  try {
+    await campusScene.prewarmShaders();
+    if (removeZombieWarmup) {
+      campusScene.renderWarmup(player.position);
+    }
+  } finally {
+    removeZombieWarmup?.();
+  }
   if (buildResult.warning) {
     hud.showToast(buildResult.warning, 4200);
   } else if (zombieModelResult.loaded) {
@@ -194,10 +244,13 @@ async function bootstrap(): Promise<void> {
 
   // 主渲染循环
   const clock = new THREE.Clock();
+  const diagnostics = new URLSearchParams(location.search).get('perf') === '1'
+    ? new FrameDiagnostics(campusScene.renderer, () => campusScene.getRenderResolution())
+    : undefined;
 
   function animate(): void {
-    requestAnimationFrame(animate);
     const delta = clock.getDelta();
+    const frameStart = diagnostics?.beginFrame() ?? 0;
     pbr.sharedUniforms.uTime.value += Math.min(delta, 0.05);
 
     const isPlaying = player.isLocked && !isPaused && !isGameOver;
@@ -240,15 +293,42 @@ async function bootstrap(): Promise<void> {
       zombieManager.update(delta, player.position, false, () => {});
     }
 
-    vegetation.update(delta);
+    const grassStart = diagnostics ? performance.now() : 0;
+    const grassTilePrepared = vegetation.update(delta, player.position);
+    const sceneStart = diagnostics ? performance.now() : 0;
     weaponSystem.update(delta);
-    campusScene.update(delta, player.position);
+    campusBuilder.updateHallLighting(player.position, currentMode);
+    const hasMovingCasters = isPlaying && currentMode === 'night' && zombieManager.activeCount > 0;
+    const flashlightShadowDirty = player.scheduleFlashlightShadow(delta, hasMovingCasters);
+    campusScene.update(delta, player.position, flashlightShadowDirty, hasMovingCasters);
+    const renderStart = diagnostics ? performance.now() : 0;
+    const shadowRefresh = campusScene.renderer.shadowMap.needsUpdate;
+    campusBuilder.updateHallReflections(campusScene.renderer, campusScene.scene, campusScene.camera);
     campusScene.render();
+    diagnostics?.record({
+      frameMs: delta * 1000,
+      gameplayMs: grassStart - frameStart,
+      grassMs: sceneStart - grassStart,
+      sceneMs: renderStart - sceneStart,
+      renderSubmitMs: performance.now() - renderStart,
+      grassTilePrepared,
+      shadowRefresh,
+    }, currentMode);
+    requestAnimationFrame(animate);
   }
 
   animate();
+  // 首帧准备发生在启动提示期间，后续游戏帧从启动完成时开始计时。
+  clock.start();
+  if (startupOverlay) startupOverlay.hidden = true;
 }
 
 bootstrap().catch((err) => {
   console.error('CampusZ 初始化失败:', err);
+  if (startupStatus) {
+    startupStatus.textContent = err instanceof Error && /WebGL context/i.test(err.message)
+      ? '浏览器无法启动 WebGL 2。请启用图形加速，或在独立的 Chrome / Edge 窗口中打开。'
+      : '校园场景启动失败，请重新加载页面。';
+  }
+  if (startupRetry) startupRetry.hidden = false;
 });

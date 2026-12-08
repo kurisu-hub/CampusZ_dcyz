@@ -4,6 +4,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { CAMPUS_CONFIG, ZOMBIE_CONFIG } from '../config';
 import type { ColliderBox, GameMode, ZombieState } from '../types';
+import { CampusCollision, MAX_STEP_HEIGHT } from '../player/CampusCollision';
 import { DamageNumbers } from './DamageNumbers';
 
 interface ZombieMaterialRecord {
@@ -86,7 +87,7 @@ export class ZombieManager {
   private readonly root = new THREE.Group();
   private readonly zombies: ZombieEntity[] = [];
   private readonly damageNumbers: DamageNumbers;
-  private colliders: ColliderBox[] = [];
+  private collision = new CampusCollision([]);
 
   private readonly gltfLoader: GLTFLoader;
   private readonly dracoLoader: DRACOLoader;
@@ -118,9 +119,6 @@ export class ZombieManager {
   });
   private readonly hpFillGeo = new THREE.PlaneGeometry(0.9, 0.07);
 
-  private readonly tempBox = new THREE.Box3();
-  private readonly tempMin = new THREE.Vector3();
-  private readonly tempMax = new THREE.Vector3();
   private readonly tempDir = new THREE.Vector3();
   private readonly tempHitPos = new THREE.Vector3();
 
@@ -216,7 +214,30 @@ export class ZombieManager {
   }
 
   public setColliders(colliders: ColliderBox[]): void {
-    this.colliders = colliders;
+    this.collision = new CampusCollision(colliders);
+  }
+
+  /** 在启动遮罩后渲染一次真实蒙皮和阴影，返回移除预热模型及骨骼 GPU 数据的函数。 */
+  public addRenderWarmup(position: THREE.Vector3): (() => void) | undefined {
+    if (!this.template) return undefined;
+
+    const model = SkeletonUtils.clone(this.template.scene);
+    model.position.set(position.x, this.template.yOffset, position.z);
+    model.scale.setScalar(this.template.scaleFactor);
+    model.rotation.y = ZOMBIE_CONFIG.MODEL_YAW_OFFSET;
+    const skeletons = new Set<THREE.Skeleton>();
+    model.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+      obj.frustumCulled = false;
+      if (obj instanceof THREE.SkinnedMesh) skeletons.add(obj.skeleton);
+    });
+    this.root.add(model);
+    return () => {
+      this.root.remove(model);
+      for (const skeleton of skeletons) skeleton.dispose();
+    };
   }
 
   public get killCount(): number {
@@ -650,7 +671,7 @@ export class ZombieManager {
       const sz = playerPos.z + Math.sin(angle) * dist;
 
       if (Math.abs(sx) > limitX || Math.abs(sz) > limitZ) continue;
-      if (this.collidesAt(sx, sz)) continue;
+      if (this.collision.isBlocked(sx, sz, 0, ZOMBIE_CONFIG.RADIUS, 1.8)) continue;
 
       this.spawnZombieAt(sx, sz);
       return true;
@@ -886,28 +907,16 @@ export class ZombieManager {
     const limitZ = CAMPUS_CONFIG.HALF_WORLD_Z - 1.2;
 
     const nextX = THREE.MathUtils.clamp(pos.x + dx, -limitX, limitX);
-    if (!this.collidesAt(nextX, pos.z)) {
-      pos.x = nextX;
-    }
-
+    this.tryGroundMove(pos, nextX, pos.z);
     const nextZ = THREE.MathUtils.clamp(pos.z + dz, -limitZ, limitZ);
-    if (!this.collidesAt(pos.x, nextZ)) {
-      pos.z = nextZ;
-    }
+    this.tryGroundMove(pos, pos.x, nextZ);
   }
 
-  private collidesAt(x: number, z: number): boolean {
+  /** 僵尸沿同一组踏面追踪玩家，命中框和动画随脚下高度移动。 */
+  private tryGroundMove(pos: THREE.Vector3, x: number, z: number): void {
     const r = ZOMBIE_CONFIG.RADIUS;
-    this.tempMin.set(x - r, 0.1, z - r);
-    this.tempMax.set(x + r, 1.8, z + r);
-    this.tempBox.set(this.tempMin, this.tempMax);
-
-    for (let i = 0; i < this.colliders.length; i++) {
-      if (this.tempBox.intersectsBox(this.colliders[i].box)) {
-        return true;
-      }
-    }
-    return false;
+    const feet = this.collision.groundAt(x, z, pos.y + MAX_STEP_HEIGHT, r);
+    if (!this.collision.isBlocked(x, z, feet, r, 1.8)) pos.set(x, feet, z);
   }
 
   private lerpAngle(current: number, target: number, alpha: number): number {

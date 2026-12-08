@@ -7,6 +7,7 @@ export type ZombieState = 'run' | 'attack' | 'death';
 export interface ColliderBox {
   id: string;
   box: THREE.Box3;
+  walkable?: boolean;
 }
 
 export interface MemoryPointData {

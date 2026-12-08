@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { GameMode } from '../types';
+import { InteractiveLawn } from './InteractiveLawn';
 import type { ProceduralPBR } from './ProceduralPBR';
 
 function pxToWorldXZ(px: number, py: number): { x: number; z: number } {
@@ -40,6 +41,7 @@ export class VegetationSystem {
   private canopyMesh!: THREE.InstancedMesh;
   private grassMesh!: THREE.InstancedMesh;
   private flagMesh!: THREE.Mesh;
+  private readonly interactiveLawn: InteractiveLawn;
 
   private readonly windUniforms = {
     uTime: { value: 0 },
@@ -48,10 +50,17 @@ export class VegetationSystem {
 
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
-  constructor(scene: THREE.Scene, pbr: ProceduralPBR) {
+  constructor(scene: THREE.Scene, pbr: ProceduralPBR, environment: readonly THREE.Object3D[]) {
     this.pbr = pbr;
     this.root.name = 'CampusVegetationRoot';
 
+    const min = pxToWorldXZ(174, 232);
+    const max = pxToWorldXZ(378, 397);
+    this.interactiveLawn = new InteractiveLawn(this.root, new THREE.Box2(
+      new THREE.Vector2(min.x, min.z),
+      new THREE.Vector2(max.x, max.z)
+    ), environment, this.windUniforms.uTime);
+    this.disposables.push(this.interactiveLawn);
     this.buildTreesAndShrubs();
     this.buildGrassTufts();
     this.buildAnimatedFlag();
@@ -394,6 +403,7 @@ export class VegetationSystem {
         if (px >= 198 && px <= 252 && py >= 126 && py <= 164) continue;
 
         const { x, z } = pxToWorldXZ(px, py);
+        if (this.interactiveLawn.covers(x, z)) continue;
         coords.push({
           x,
           z,
@@ -476,9 +486,11 @@ export class VegetationSystem {
     this.canopyMesh.castShadow = mode === 'day';
   }
 
-  public update(delta: number): void {
+  /** 更新风和踩踏状态，并返回本帧是否准备了一块草坪。 */
+  public update(delta: number, playerPosition: THREE.Vector3): boolean {
     const dt = Math.min(delta, 0.05);
     this.windUniforms.uTime.value += dt;
+    return this.interactiveLawn.update(playerPosition, this.windUniforms.uTime.value);
   }
 
   public dispose(): void {

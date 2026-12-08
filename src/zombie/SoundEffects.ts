@@ -10,7 +10,12 @@ export class SoundEffects {
   private audioCtx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
 
-  private ensureContext(): AudioContext | null {
+  /** 在启动遮罩期间分配音频上下文和枪声缓冲，实际播放时再恢复音频设备。 */
+  public prepare(): void {
+    this.getAudioResources();
+  }
+
+  private getAudioResources(): AudioContext | null {
     try {
       if (!this.audioCtx) {
         const AudioCtx =
@@ -18,9 +23,6 @@ export class SoundEffects {
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
         this.audioCtx = new AudioCtx();
-      }
-      if (this.audioCtx.state === 'suspended') {
-        void this.audioCtx.resume();
       }
       if (!this.noiseBuffer) {
         const len = Math.floor(this.audioCtx.sampleRate * 0.25);
@@ -34,6 +36,14 @@ export class SoundEffects {
     } catch {
       return null;
     }
+  }
+
+  private ensureContext(): AudioContext | null {
+    const ctx = this.getAudioResources();
+    if (ctx?.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx;
   }
 
   /** 合成干脆有力的枪声 */
