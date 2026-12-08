@@ -166,7 +166,7 @@ export class CampusBuilder {
   }
 
   private async loadCustomCampusModel(url: string): Promise<CampusBuildResult> {
-    const [gltf, corridor, finishes] = await Promise.all([
+    const [gltf, corridor, finishes, streetLampModel] = await Promise.all([
       this.gltfLoader.loadAsync(url),
       this.gltfLoader.loadAsync('/models/teaching-hall-corridor.glb')
         .catch((err) => {
@@ -178,6 +178,10 @@ export class CampusBuilder {
           console.warn('[CampusBuilder] 教学楼精修贴图不可用，继续使用原材质。', err);
           return undefined;
         }),
+      this.gltfLoader.loadAsync('/models/campus-street-lamps.glb').catch((err) => {
+        console.warn('[CampusBuilder] 新路灯模型加载失败，使用校园原路灯。', err);
+        return undefined;
+      }),
     ]);
     this.hallFinishes = finishes;
     const campusGroup = new THREE.Group();
@@ -187,6 +191,33 @@ export class CampusBuilder {
 
     const colliders: ColliderBox[] = [];
     const environmentMeshes: THREE.Object3D[] = [];
+    const streetLampEmitters: THREE.Vector3[] = [];
+    const streetLampMeshes: THREE.Mesh[] = [];
+    if (streetLampModel) {
+      streetLampModel.scene.updateMatrixWorld(true);
+      streetLampModel.scene.traverse((obj) => {
+        if (obj.name.startsWith('StreetLampEmitter_')) {
+          streetLampEmitters.push(obj.getWorldPosition(new THREE.Vector3()));
+        } else if (obj instanceof THREE.Mesh) {
+          streetLampMeshes.push(obj);
+        }
+      });
+    }
+    // 灯壳和定位点都存在时，再用新灯替换校园 GLB 中的原灯杆和灯罩。
+    const hasStreetLamps = streetLampMeshes.length > 0 && streetLampEmitters.length > 0;
+    if (hasStreetLamps && streetLampModel) {
+      streetLampModel.scene.name = 'CampusStreetLamps';
+      campusGroup.add(streetLampModel.scene);
+      for (const mesh of streetLampMeshes) {
+        const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        mesh.castShadow = materials.some((mat) => mat.name !== 'StreetLampLED' && mat.name !== 'StreetLampDiffuser');
+        mesh.receiveShadow = true;
+        environmentMeshes.push(mesh);
+        for (const mat of materials) {
+          if (mat instanceof THREE.MeshStandardMaterial && mat.name === 'StreetLampLED') this.lampGlowMaterials.push(mat);
+        }
+      }
+    }
 
     gltf.scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
@@ -197,6 +228,10 @@ export class CampusBuilder {
 
       // 南门由独立模型及通道设施接管，跳过校园文件里的旧门体和旧碰撞。
       if (combinedName.includes('maingate_')) {
+        obj.visible = false;
+        return;
+      }
+      if (hasStreetLamps && combinedName.includes('no_collider_campus_lamps')) {
         obj.visible = false;
         return;
       }
@@ -289,6 +324,7 @@ export class CampusBuilder {
       campusGroup,
       colliders,
       environmentMeshes,
+      streetLampEmitters: hasStreetLamps ? streetLampEmitters : undefined,
       usedCustomModel: true,
     };
   }

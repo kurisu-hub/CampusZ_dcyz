@@ -23,6 +23,7 @@ export interface CampusBuildResult {
   campusGroup: THREE.Group;
   colliders: ColliderBox[];
   environmentMeshes: THREE.Object3D[];
+  streetLampEmitters?: THREE.Vector3[];
   usedCustomModel: boolean;
   warning?: string;
 }

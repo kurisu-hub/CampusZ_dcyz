@@ -338,6 +338,35 @@ export class AtmosphereSystem {
     }
   }
 
+  /** 用 Blender 的灯罩坐标对齐夜间光锥与池化点光源，原模型仍可沿用旧灯位。 */
+  public setStreetLampEmitters(emitters: readonly THREE.Vector3[]): void {
+    this.clearStreetLampVisuals();
+    this.lampSpots.length = 0;
+    this.streetConeMat.uniforms.uGain.value = 0.11;
+
+    const geometry = new THREE.ConeGeometry(2.8, 1, 14, 1, true);
+    const cones = new THREE.InstancedMesh(geometry, this.streetConeMat, emitters.length);
+    cones.name = 'CampusStreetLampBeams';
+    const transform = new THREE.Object3D();
+    emitters.forEach(({ x, y, z }, index) => {
+      transform.position.set(x, y / 2, z);
+      transform.scale.set(1, y, 1);
+      transform.updateMatrix();
+      cones.setMatrixAt(index, transform.matrix);
+      this.lampSpots.push({ x, y: y - 0.08, z, intensity: 37, dist: 25 });
+    });
+    this.nightVisualsRoot.add(cones);
+  }
+
+  private clearStreetLampVisuals(): void {
+    for (const child of [...this.nightVisualsRoot.children]) {
+      if (!(child instanceof THREE.InstancedMesh)) continue;
+      child.removeFromParent();
+      child.geometry.dispose();
+      child.dispose();
+    }
+  }
+
   private setSkyUniformsForMode(mode: GameMode): void {
     if (mode === 'day') {
       this.skyMat.uniforms.uSunDir.value.copy(this.daySunDir);
@@ -500,6 +529,7 @@ export class AtmosphereSystem {
     this.pmremGenerator.dispose();
     this.skyMesh.geometry.dispose();
     this.skyMat.dispose();
+    this.clearStreetLampVisuals();
     this.streetConeMat.dispose();
     this.lampOrbMat.dispose();
     this.rainLines.geometry.dispose();

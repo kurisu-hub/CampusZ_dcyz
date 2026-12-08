@@ -88,6 +88,7 @@ async function bootstrap(): Promise<void> {
       })
       .finally(() => gateDecoder.dispose()),
   ]);
+  if (buildResult.streetLampEmitters) campusScene.atmosphere.setStreetLampEmitters(buildResult.streetLampEmitters);
 
   // 5B. 构建 Saltline 级高精度微缩拼装常德市鼎城区第一中学南正大门标杆区域
   const mainGate = new MainGateBuilder(campusScene.scene, pbr, gpuPbr, gateModel);
