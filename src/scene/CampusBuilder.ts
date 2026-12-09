@@ -29,6 +29,10 @@ const GROUND_RECEIVER_KEYWORDS = [
   'track_',
 ];
 
+const LEGACY_OBSERVATORY_PARTS = [
+  'building_observatory_tower', 'building_science_west', 'building_science_east', 'no_collider_science_porch',
+];
+
 /**
  * 负责构建占位校园场景，并加载 Blender 导出的 campus.glb 模型：
  * - 自动为所有地面/建筑生成 1:1 真实米制世界空间投影 UV
@@ -166,7 +170,7 @@ export class CampusBuilder {
   }
 
   private async loadCustomCampusModel(url: string): Promise<CampusBuildResult> {
-    const [gltf, corridor, finishes, streetLampModel] = await Promise.all([
+    const [gltf, corridor, finishes, streetLampModel, observatory] = await Promise.all([
       this.gltfLoader.loadAsync(url),
       this.gltfLoader.loadAsync('/models/teaching-hall-corridor.glb')
         .catch((err) => {
@@ -180,6 +184,10 @@ export class CampusBuilder {
         }),
       this.gltfLoader.loadAsync('/models/campus-street-lamps.glb').catch((err) => {
         console.warn('[CampusBuilder] 新路灯模型加载失败，使用校园原路灯。', err);
+        return undefined;
+      }),
+      this.gltfLoader.loadAsync('/models/science-observatory.glb').catch((err) => {
+        console.warn('[CampusBuilder] 天文台外部模型加载失败，沿用原科技楼。', err);
         return undefined;
       }),
     ]);
@@ -219,6 +227,13 @@ export class CampusBuilder {
       }
     }
 
+    const hasNewObservatory = !!observatory?.scene.getObjectByName('Observatory_Exterior') &&
+      ['West', 'Tower', 'East'].every((part) => observatory.scene.getObjectByName(`Collider_Observatory_${part}`));
+    const hasCourtyardPavilions = hasNewObservatory && !!observatory?.scene.getObjectByName('Observatory_CourtyardPavilions');
+    if (observatory && hasNewObservatory) {
+      this.installObservatory(observatory.scene, campusGroup, colliders, environmentMeshes);
+    }
+
     gltf.scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
 
@@ -234,6 +249,18 @@ export class CampusBuilder {
       if (hasStreetLamps && combinedName.includes('no_collider_campus_lamps')) {
         obj.visible = false;
         return;
+      }
+      if (hasNewObservatory && LEGACY_OBSERVATORY_PARTS.some((part) => combinedName.includes(part))) {
+        obj.visible = false;
+        return;
+      }
+      // 原庭院网格还包括石台和雕塑，只隐藏已替换的红色屋顶与木柱。
+      if (hasCourtyardPavilions && combinedName.includes('no_collider_science_corridor')) {
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        if (materials.every((mat) => mat.name === 'RoofRed' || mat.name === 'PavilionWood')) {
+          obj.visible = false;
+          return;
+        }
       }
       // 新模型带独立地板和墙体，旧教学楼的整块封闭碰撞不能继续挡在门廊上。
       if (corridor && (
@@ -327,6 +354,58 @@ export class CampusBuilder {
       streetLampEmitters: hasStreetLamps ? streetLampEmitters : undefined,
       usedCustomModel: true,
     };
+  }
+
+  /** 接入科技楼外部与门廊台阶碰撞。外立面采用 Blender 内随模型导出的材质。 */
+  private installObservatory(
+    observatory: THREE.Group,
+    root: THREE.Group,
+    colliders: ColliderBox[],
+    environmentMeshes: THREE.Object3D[],
+  ): void {
+    observatory.name = 'ScienceObservatory';
+    root.add(observatory);
+    observatory.updateMatrixWorld(true);
+    observatory.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      const walkable = obj.name.startsWith('Walk_Observatory_');
+      if (walkable || obj.name.startsWith('Collider_Observatory_')) {
+        obj.visible = false;
+        const box = new THREE.Box3().setFromObject(obj);
+        if (!box.isEmpty()) colliders.push({ id: obj.name, box, walkable });
+        return;
+      }
+      const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const isContactShadow = materials.every((mat) => mat.name === 'Observatory_DomeContactShadow');
+      obj.castShadow = !isContactShadow && !materials.some((mat) => mat.name === 'Observatory_SampleGlazing');
+      obj.receiveShadow = true;
+      if (!isContactShadow) environmentMeshes.push(obj);
+      for (const mat of materials) {
+        if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
+        if (mat.name === 'Observatory_SampleGlazing') {
+          this.applyObservatoryGlazing(mat);
+        } else if (/Observatory_.*(Glass|Pane)/.test(mat.name)) {
+          mat.envMapIntensity = .7;
+        }
+      }
+    });
+  }
+
+  /** 正视能看见退进的暗底，斜视逐渐以原天空环境反射为主。 */
+  private applyObservatoryGlazing(material: THREE.MeshStandardMaterial): void {
+    material.transparent = true;
+    material.depthWrite = false;
+    material.opacity = 1;
+    material.envMapIntensity = .82;
+    material.onBeforeCompile = (shader) => {
+      // 利用已有环境贴图和视角调节透光比例，不增加折射或反射渲染通道。
+      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+        #include <opaque_fragment>
+        float viewFacing = clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+        float grazing = pow(1.0 - viewFacing, 2.1);
+        gl_FragColor.a = mix(0.32, 0.93, grazing);`);
+    };
+    material.customProgramCacheKey = () => 'observatory-sample-glazing';
   }
 
   /**

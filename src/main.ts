@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
-import { CAMPUS_CONFIG, MEMORY_POINTS } from './config';
+import { CAMPUS_CONFIG, MEMORY_POINTS, PLAYER_CONFIG } from './config';
 import { CampusScene } from './scene/CampusScene';
 import { ProceduralPBR } from './scene/ProceduralPBR';
 import { GpuPBRGenerator } from './scene/GpuPBRGenerator';
@@ -222,6 +222,12 @@ async function bootstrap(): Promise<void> {
 
   // 第一帧至少成功提交后才显示「开始探索」，避免用户在渲染阻塞时点到按钮。
   applyMode('day');
+  // 对比页可直接从科技楼庭院开始漫游，默认校园入口仍按配置出生。
+  if (new URLSearchParams(location.search).get('view') === 'observatory'
+    && buildResult.campusGroup.getObjectByName('ScienceObservatory')) {
+    campusScene.camera.position.set(-72, PLAYER_CONFIG.EYE_HEIGHT + .12, -32.4);
+    campusScene.camera.lookAt(-89, 10.8, -64);
+  }
   await reportStartup('正在预热昼夜画面和角色，首次打开可能较慢…');
   sfx.prepare();
   const warmupPosition = campusScene.camera.getWorldDirection(new THREE.Vector3())
