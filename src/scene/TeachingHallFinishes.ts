@@ -15,6 +15,31 @@ type Finish = keyof typeof TILE_METERS;
 type SurfaceTextures = { response: THREE.Texture; normal: THREE.Texture };
 type FacadeProfile = 'wall' | 'column' | 'entry-column';
 
+// Blender 的噪声节点没有导出为 glTF 底色。只补齐缺色的材质，保留后续烘焙的颜色贴图。
+const HALL_BASE_COLORS: Record<string, number> = {
+  '教学楼 · 暖米黄外墙': 0xd1bd99,
+  '教学楼 · 连廊底板': 0xb3a694,
+  '教学楼 · 栏板及挑檐': 0xc8b391,
+  '教学楼 · 浅色柱面': 0xd5d0bf,
+  '教学楼 · 石材压顶': 0xcec5af,
+  '入口 · 灰米色石材': 0xaca9a1,
+  '入口 · 台阶收边': 0xb4b1a6,
+  '入口 · 底座接缝': 0x716b61,
+  '教学楼 · 水磨石地面': 0xaaa293,
+  '教学楼 · 深灰绿窗玻璃': 0x26352f,
+  '教学楼 · 雾灰窗玻璃': 0x59645e,
+  '教学楼 · 灰色屋面': 0x7d7b70,
+  Hall_Corridor_Plaster: 0xd2c7ad,
+  Hall_Corridor_Wood: 0x896447,
+};
+
+export function restoreHallColor(material: THREE.MeshStandardMaterial): void {
+  const color = HALL_BASE_COLORS[material.name.replace(/\.\d+$/, '')];
+  if (color !== undefined && !material.map && material.color.getHex() === 0xffffff) {
+    material.color.setHex(color);
+  }
+}
+
 interface FinishOptions {
   kind: Finish;
   normalStrength: number;
@@ -48,7 +73,7 @@ function specForMaterial(name: string): FinishOptions | undefined {
 /** 向指定教学楼表面附加中性 PBR 细节，沿用实际模型的颜色、顶点和碰撞。 */
 export class TeachingHallFinishes {
   private readonly neutralReflection = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
-  private readonly reflection = {
+  public readonly reflection = {
     active: { value: 0 },
     height: { value: 0 },
     matrix: { value: new THREE.Matrix4() },
@@ -158,10 +183,14 @@ export class TeachingHallFinishes {
 
   public applyApproachPaving(mesh: THREE.Mesh): void {
     const name = mesh.name.toLowerCase();
-    if (!APPROACH_PAVING_OBJECTS.has(name)
-      || !(mesh.material instanceof THREE.MeshStandardMaterial)) return;
+    const approach = APPROACH_PAVING_OBJECTS.has(name);
+    if (approach || name.startsWith('road_') || name.includes('_plaza')) {
+      this.pavingBounds.push(new THREE.Box3().setFromObject(mesh));
+    }
+    if (!approach || !(mesh.material instanceof THREE.MeshStandardMaterial)) return;
     // 其他校内广场也引用这份材质，克隆后再替换，以免改到其他区域。
     const material = mesh.material.clone();
+    material.color.setHex(0xaca89e);
     this.pavingMaterials.add(material);
     mesh.material = material;
     if (this.approachBrick) {
@@ -172,7 +201,6 @@ export class TeachingHallFinishes {
     } else {
       this.apply(material, { kind: 'paving', normalStrength: 1, tintStrength: .54 });
     }
-    this.pavingBounds.push(new THREE.Box3().setFromObject(mesh));
   }
 
   private apply(material: THREE.MeshStandardMaterial, options: FinishOptions, plazaBrick?: SurfaceTextures): void {
@@ -206,11 +234,8 @@ export class TeachingHallFinishes {
         .replace('#include <roughnessmap_fragment>', `
           float roughnessFactor = clamp(finishSample.g * uFinish.x + uFinish.y, 0.065, 1.0);`);
       if (plazaBrick) {
-        // 读取原地砖颜色贴图的最末层 mip，沿用平均底色并去掉旧砖缝的重影。
-        shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', `
-          #ifdef USE_MAP
-            diffuseColor.rgb *= textureLod(map, vec2(0.5), 16.0).rgb;
-          #endif`);
+        // 园路使用独立的砖缝与底色，避免叠上广场方砖的接缝。
+        shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', '');
       }
       if (floorFinish) {
         shader.uniforms.uFinishWetness = this.wetness;

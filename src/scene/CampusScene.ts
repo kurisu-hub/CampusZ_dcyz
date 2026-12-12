@@ -3,6 +3,8 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import { ContactShadowsPass } from './ContactShadowsPass';
 import type { GameMode } from '../types';
 import { AtmosphereSystem } from './AtmosphereSystem';
 
@@ -35,6 +37,7 @@ const CINEMATIC_GRADE = /* glsl */ `
 
 // 夜间 3D 和辉光共用约 900p 的像素预算。
 const NIGHT_PIXEL_BUDGET = 1600 * 900;
+const SHADOW_RANGE = 75;
 
 /**
  * 管理 Three.js 渲染管线、AgX 电影色调映射、UnrealBloom 后处理、
@@ -47,6 +50,8 @@ export class CampusScene {
   public readonly atmosphere: AtmosphereSystem;
 
   private readonly composer: EffectComposer;
+  private readonly contactPass: ContactShadowsPass;
+  private readonly antialias = new SMAAPass(1, 1);
   private readonly bloomPass: UnrealBloomPass;
   private readonly outputPass: OutputPass;
   private readonly viewportSize = new THREE.Vector2();
@@ -67,7 +72,7 @@ export class CampusScene {
   private lastShadowSnapZ = Infinity;
   private directionalShadowAge = 0;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, sky?: THREE.Texture) {
     this.scene = new THREE.Scene();
 
     const width = container.clientWidth || window.innerWidth;
@@ -100,22 +105,22 @@ export class CampusScene {
     this.hemiLight.position.set(0, 140, 0);
     this.scene.add(this.hemiLight);
 
-    // 2. 主方向光（1024x1024 + 紧缩 ±54m 视锥 + 按需更新，兼顾锐利阴影与高帧率）
+    // 2. 入口与教学楼之间需同时覆盖行道树和建筑投影。
     this.dirLight = new THREE.DirectionalLight(0xffebd2, 2.55);
     this.dirLight.position.set(130, 115, -155);
     this.dirLight.castShadow = true;
     this.dirLight.shadow.autoUpdate = false;
-    this.dirLight.shadow.mapSize.width = 1024;
-    this.dirLight.shadow.mapSize.height = 1024;
+    const shadowSize = this.renderer.capabilities.maxTextureSize >= 8192 && width >= 1024 ? 4096 : 2048;
+    this.dirLight.shadow.mapSize.setScalar(shadowSize);
     this.dirLight.shadow.camera.near = 8;
     this.dirLight.shadow.camera.far = 340;
-    const shadowRange = 54;
+    const shadowRange = SHADOW_RANGE;
     this.dirLight.shadow.camera.left = -shadowRange;
     this.dirLight.shadow.camera.right = shadowRange;
     this.dirLight.shadow.camera.top = shadowRange;
     this.dirLight.shadow.camera.bottom = -shadowRange;
-    this.dirLight.shadow.bias = -0.00018;
-    this.dirLight.shadow.normalBias = 0.06;
+    this.dirLight.shadow.bias = -0.000055;
+    this.dirLight.shadow.normalBias = 0.022;
     this.dirLight.shadow.radius = 2.0;
     this.scene.add(this.dirLight);
     this.scene.add(this.dirLight.target);
@@ -126,11 +131,17 @@ export class CampusScene {
     this.scene.add(this.fillBounceLight);
 
     // 4. 大气天空穹顶 + PMREM 环境反射 + 黑夜路灯体积光 + 微雨
-    this.atmosphere = new AtmosphereSystem(this.scene, this.renderer);
+    this.atmosphere = new AtmosphereSystem(this.scene, this.renderer, sky);
 
     // 5. 在 AgX 和 sRGB 转换后直接做校色，省掉一次全屏缓冲读写。
     this.composer = new EffectComposer(this.renderer);
+    // 后处理会交换读写缓冲，两侧均提供当前帧的深度。
+    for (const buffer of [this.composer.readBuffer, this.composer.writeBuffer]) {
+      buffer.depthTexture = new THREE.DepthTexture(buffer.width, buffer.height);
+    }
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.contactPass = new ContactShadowsPass(this.camera);
+    this.composer.addPass(this.contactPass);
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
@@ -146,6 +157,7 @@ export class CampusScene {
       .replace('#include <colorspace_pars_fragment>', '#include <colorspace_pars_fragment>\n' + CINEMATIC_GRADE)
       .replace(/\}\s*$/, '  gl_FragColor.rgb = gradeCampusColor(gl_FragColor.rgb, vUv);\n}');
     this.composer.addPass(this.outputPass);
+    this.composer.addPass(this.antialias);
 
     this.applyMode('day');
 
@@ -169,25 +181,25 @@ export class CampusScene {
 
     if (mode === 'day') {
       this.scene.background = null;
-      fog.color.setHex(0xcbb9ab);
-      fog.density = 0.0036;
+      fog.color.setHex(0xbccad5);
+      fog.density = 0.0039;
 
       this.hemiLight.color.setHex(0xd4ecff);
       this.hemiLight.groundColor.setHex(0x6e6452);
-      this.hemiLight.intensity = 0.52;
+      this.hemiLight.intensity = 0.48;
 
-      this.dirLight.color.setHex(0xffcc9a);
-      this.dirLight.intensity = 2.95;
+      this.dirLight.color.setHex(0xffdbab);
+      this.dirLight.intensity = 6.2;
 
       this.fillBounceLight.color.setHex(0x9bc5e8);
-      this.fillBounceLight.intensity = 0.34;
+      this.fillBounceLight.intensity = 0.13;
 
-      this.renderer.toneMappingExposure = 1.04;
-      this.bloomPass.strength = 0.18;
-      this.bloomPass.threshold = 0.95;
-      this.gradeUniforms.uVignette.value = 0.2;
-      this.gradeUniforms.uContrast.value = 1.06;
-      this.gradeUniforms.uSaturation.value = 1.08;
+      this.renderer.toneMappingExposure = 1.12;
+      this.bloomPass.strength = 0.085;
+      this.bloomPass.threshold = 1.55;
+      this.gradeUniforms.uVignette.value = 0.14;
+      this.gradeUniforms.uContrast.value = 1.12;
+      this.gradeUniforms.uSaturation.value = 1.04;
     } else {
       this.scene.background = null;
       fog.color.setHex(0x091426);
@@ -204,7 +216,7 @@ export class CampusScene {
       this.fillBounceLight.intensity = 0.16;
 
       this.renderer.toneMappingExposure = 1.02;
-      this.bloomPass.strength = 0.42;
+      this.bloomPass.strength = 0.29;
       this.bloomPass.threshold = 0.78;
       this.gradeUniforms.uVignette.value = 0.42;
       this.gradeUniforms.uContrast.value = 1.08;
@@ -241,7 +253,7 @@ export class CampusScene {
     const isNight = this.currentMode === 'night';
     const sunDir = isNight ? this.atmosphere.nightMoonDir : this.atmosphere.daySunDir;
 
-    const texelSize = (54 * 2) / 1024;
+    const texelSize = (SHADOW_RANGE * 2) / this.dirLight.shadow.mapSize.x;
     const snapX = Math.round(playerPos.x / texelSize) * texelSize;
     const snapZ = Math.round(playerPos.z / texelSize) * texelSize;
 
@@ -303,6 +315,8 @@ export class CampusScene {
   public dispose(): void {
     window.removeEventListener('resize', this.resizeHandler);
     this.atmosphere.dispose();
+    this.contactPass.dispose();
+    this.antialias.dispose();
     this.bloomPass.dispose();
     this.outputPass.dispose();
     this.composer.dispose();

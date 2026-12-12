@@ -1,14 +1,43 @@
 import * as THREE from 'three';
 
 export interface PBRTextureSet {
-  map: THREE.CanvasTexture;
-  normalMap: THREE.CanvasTexture;
-  roughnessMap: THREE.CanvasTexture;
+  map: THREE.Texture;
+  normalMap: THREE.Texture;
+  roughnessMap: THREE.Texture;
+}
+
+/** 每组扫描贴图独立回退，避免缺少一张法线时把两种不同尺寸的表面混在一起。 */
+export async function loadSurface(name: string): Promise<PBRTextureSet | undefined> {
+  const loader = new THREE.TextureLoader();
+  const maps = await Promise.allSettled(['color', 'normal', 'roughness'].map((channel) =>
+    loader.loadAsync(`/materials/outdoor/${name}-${channel}.webp`)));
+  const textures: THREE.Texture[] = [];
+  for (const result of maps) {
+    if (result.status !== 'fulfilled') continue;
+    const texture = result.value;
+    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+    texture.anisotropy = 8; // Three.js 上传时会限制到设备支持的上限。
+    textures.push(texture);
+  }
+  if (textures.length !== maps.length) {
+    textures.forEach((texture) => texture.dispose());
+    console.warn(`[Campus] ${name} 贴图不完整，改用程序材质。`);
+    return undefined;
+  }
+  const [map, normalMap, roughnessMap] = textures;
+  map.colorSpace = THREE.SRGBColorSpace;
+  return { map, normalMap, roughnessMap };
 }
 
 export interface WorldDetailUniforms {
   uWetness: { value: number };
   uTime: { value: number };
+  reflection?: {
+    active: { value: number };
+    height: { value: number };
+    matrix: { value: THREE.Matrix4 };
+    image: { value: THREE.Texture };
+  };
 }
 
 function hash2(x: number, y: number, seed: number): number {
@@ -188,6 +217,7 @@ export function injectWorldDetailShader(
   sharedUniforms: WorldDetailUniforms,
   options: {
     enablePuddles?: boolean;
+    asphalt?: boolean;
     groundAOStrength?: number;
     macroVariation?: number;
   } = {}
@@ -195,6 +225,7 @@ export function injectWorldDetailShader(
   const enablePuddles = options.enablePuddles ?? false;
   const groundAOStrength = options.groundAOStrength ?? 0.34;
   const macroVariation = options.macroVariation ?? 0.14;
+  const reflection = enablePuddles ? sharedUniforms.reflection : undefined;
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWetness = sharedUniforms.uWetness;
@@ -261,7 +292,7 @@ export function injectWorldDetailShader(
          diffuseColor.rgb *= (1.0 + macroCombined * uMacroVar * 2.0);
 
          float upFacing = smoothstep(0.35, 0.85, vCampusWorldNormal.y);
-         float lowBand = smoothstep(1.15, 0.0, vCampusWorldPos.y) * (1.0 - upFacing);
+         float lowBand = (1.0 - smoothstep(0.0, 1.15, vCampusWorldPos.y)) * (1.0 - upFacing);
          diffuseColor.rgb *= (1.0 - lowBand * uGroundAO);
 
          float wetDarken = uWetness * (upFacing * 0.32 + lowBand * 0.28);
@@ -270,19 +301,72 @@ export function injectWorldDetailShader(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
+         float puddleMask = 0.0;
          if (uEnablePuddles > 0.5 && uWetness > 0.01) {
            float upMask = smoothstep(0.65, 0.95, vCampusWorldNormal.y);
            float pN1 = cNoise(vCampusWorldPos.xz * 0.085);
            float pN2 = cNoise(vCampusWorldPos.xz * 0.24 + vec2(5.2, 11.8));
-           float puddleMask = smoothstep(0.52, 0.68, pN1 * 0.7 + pN2 * 0.3) * upMask * uWetness;
+           float grain = cNoise(vCampusWorldPos.xz * 1.4);
+           puddleMask = smoothstep(0.39, 0.66, pN1 * 0.43 + pN2 * 0.42 + grain * 0.15) * upMask * uWetness;
+           diffuseColor.rgb *= 1.0 - 0.38 * puddleMask;
            roughnessFactor = mix(roughnessFactor, roughnessFactor * 0.52, upMask * uWetness);
            roughnessFactor = mix(roughnessFactor, 0.06, puddleMask);
          }`
       );
+    if (options.asphalt) {
+      // 门外车道和校内道路共用世界坐标。用两种尺度、不平行的取样打断扫描裂纹的周期。
+      shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', `
+        vec2 road = vCampusWorldPos.xz;
+        vec2 warped = road + 0.72 * vec2(cNoise(road * 0.26), cNoise(road * 0.31 + 43.0));
+        mat2 rotA = mat2(0.94, 0.34, -0.34, 0.94);
+        mat2 rotB = mat2(0.61, -0.79, 0.79, 0.61);
+        vec2 uvA = rotA * warped * 0.268;
+        vec2 uvB = rotB * road * 0.427;
+        float mask = smoothstep(0.22, 0.75, cNoise(road * 0.22 + 19.3));
+        vec3 aggregate = mix(texture2D(map, uvA).rgb, texture2D(map, uvB).rgb, mask);
+        float curb = abs(road.x + 40.7);
+        float gutter = smoothstep(5.24, 5.98, curb + 0.21 * cNoise(road * 3.5))
+          * (1.0 - smoothstep(6.0, 6.3, curb)) * (1.0 - smoothstep(61.8, 62.4, road.y));
+        diffuseColor.rgb *= aggregate * (0.82 - 0.32 * gutter);
+      `).replace('#include <roughnessmap_fragment>', `
+        float roughnessFactor = roughness * mix(texture2D(roughnessMap, uvA).g,
+          texture2D(roughnessMap, uvB).g, mask);`)
+        .replace('#include <normal_fragment_maps>', `
+          vec2 slopeA = (texture2D(normalMap, uvA).xy * 2.0 - 1.0) * rotA;
+          vec2 slopeB = (texture2D(normalMap, uvB).xy * 2.0 - 1.0) * rotB;
+          vec2 slope = mix(slopeA, slopeB, mask) * normalScale * (1.0 - 0.7 * puddleMask);
+          normal = normalize(tbn * vec3(slope, 1.0));`);
+    }
+    if (reflection) {
+      // 与楼前广场共用一个平面反射目标。只在雨夜的低洼处采样，避免整条道路像镜面。
+      shader.uniforms.uReflection = reflection.image;
+      shader.uniforms.uReflectionMatrix = reflection.matrix;
+      shader.uniforms.uReflectionHeight = reflection.height;
+      shader.uniforms.uReflectionActive = reflection.active;
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', `#include <common>
+          uniform sampler2D uReflection;
+          uniform mat4 uReflectionMatrix;
+          uniform float uReflectionHeight;
+          uniform float uReflectionActive;`)
+        .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+          if (uReflectionActive > 0.5 && uWetness > 0.0 && vCampusWorldNormal.y > 0.94
+              && abs(vCampusWorldPos.y - uReflectionHeight) < 0.085) {
+            vec4 project = uReflectionMatrix * vec4(vCampusWorldPos, 1.0);
+            vec2 uv = project.xy / max(0.0001, project.w);
+            vec2 border = min(uv, 1.0 - uv);
+            float edge = smoothstep(0.005, 0.08, min(border.x, border.y));
+            float grazing = 1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0);
+            float wet = 0.14 + 0.86 * puddleMask;
+            vec2 ripple = vec2(cNoise(vCampusWorldPos.xz * 8.5 + uTime * 0.31),
+              cNoise(vCampusWorldPos.xz * 21.0 - uTime * 0.34)) - 0.5;
+            vec3 image = texture2D(uReflection, uv + ripple * (0.014 + 0.04 * roughnessFactor)).rgb;
+            gl_FragColor.rgb += image * wet * (0.13 + 0.79 * pow(grazing, 2.5)) * edge;
+          }`);
+    }
   };
 
-  // 材质差异已由各自的 uniform 保存，同一段 GLSL 可复用编译结果。
-  material.customProgramCacheKey = () => 'campus-world-detail';
+  material.customProgramCacheKey = () => `campus-detail-${!!options.asphalt}-${!!reflection}`;
 }
 
 /**
@@ -314,7 +398,7 @@ export class ProceduralPBR {
 
   private readonly disposables: THREE.Texture[] = [];
 
-  constructor(renderer: THREE.WebGLRenderer) {
+  constructor(renderer: THREE.WebGLRenderer, bark?: PBRTextureSet) {
     this.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
     this.plazaPavers = this.buildPlazaPavers(512);
@@ -326,8 +410,8 @@ export class ProceduralPBR {
     this.brick = this.buildRedBrick(512);
     this.granite = this.buildGranite(512);
     this.windowPane = this.buildWindowFacade(512);
-    this.bark = this.buildTreeBark(512);
-    this.leafClusterMap = this.buildLeafClusterAtlas(512);
+    this.bark = bark ? this.trackSet(bark) : this.buildTreeBark(512);
+    this.leafClusterMap = this.buildLeafClusterAtlas(768);
     this.grassTuftMap = this.buildGrassTuftTexture(256);
     this.mottoPlaqueMap = this.buildMottoPlaqueTexture();
     this.gateSignMap = this.buildGateSignTexture();
@@ -854,62 +938,57 @@ export class ProceduralPBR {
     const ctx = canvas.getContext('2d')!;
     ctx.clearRect(0, 0, size, size);
 
-    const cx = size * 0.5;
-    const cy = size * 0.5;
-
-    ctx.strokeStyle = '#4a3828';
+    const cx = size * .5, cy = size * .5;
     ctx.lineCap = 'round';
-    for (let i = 0; i < 6; i++) {
-      const ang = (i / 6) * Math.PI * 2 + 0.3;
-      const len = size * (0.24 + hash2(i, 1, 601) * 0.14);
-      ctx.lineWidth = 4;
+    const twigs: Array<[number, number, number]> = [];
+    // 每根枝条带两列叶片和生长方向不同的侧枝，剪影在枝尖自然变疏。
+    const shoot = (x: number, y: number, angle: number, length: number, count: number, seed: number) => {
+      ctx.strokeStyle = '#51422c';
+      ctx.lineWidth = size * .0032;
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.lineTo(cx + Math.cos(ang) * len, cy + Math.sin(ang) * len);
+      ctx.moveTo(x, y);
+      for (let i = 1; i <= count; i++) {
+        angle += (hash2(seed, i, 143) - .48) * .46;
+        x += Math.cos(angle) * length / count;
+        y += Math.sin(angle) * length / count;
+        ctx.lineTo(x, y);
+        if (count > 6 && i < 3) continue;
+        for (const side of [-1, 1]) {
+          twigs.push([x, y, angle + side * (.33 + hash2(i, seed + side, 801) * 1.32)]);
+        }
+      }
       ctx.stroke();
+    };
+    for (let k = 0; k < 11; k++) {
+      const a = k * 2.4 + hash2(k, 3, 59) * .45;
+      const length = size * (.27 + hash2(k, 6, 672) * .16);
+      shoot(cx, cy, a, length, 9, k);
+      for (const side of [-1, 1]) {
+        const r = length * .54;
+        shoot(cx + r * Math.cos(a), cy + r * Math.sin(a), a + side * .85, length * .48, 4, 71 + k + side * 31);
+      }
     }
-
-    const leafColors = [
-      '#244622', '#2d5628', '#33632c',
-      '#3c7233', '#49823a', '#599441', '#6ba347',
-    ];
-
-    for (let i = 0; i < 115; i++) {
-      const layer = i / 115;
-      const ang = hash2(i, 2, 613) * Math.PI * 2;
-      const radius = Math.sqrt(hash2(i, 3, 619)) * size * 0.37;
-      const lx = cx + Math.cos(ang) * radius;
-      const ly = cy + Math.sin(ang) * radius;
-      const leafLen = size * (0.065 + hash2(i, 4, 631) * 0.055);
-      const leafWid = leafLen * (0.42 + hash2(i, 5, 641) * 0.16);
-      const rot = ang + (hash2(i, 6, 647) - 0.5) * 1.4;
-
-      const colorIdx = Math.min(
-        leafColors.length - 1,
-        Math.floor(layer * leafColors.length * 0.85 + hash2(i, 7, 653) * 1.6)
-      );
-
+    twigs.forEach(([x, y, a], i) => {
+      const l = size * (.036 + hash2(i, 4, 631) * .048);
+      const w = l * (.19 + .27 * hash2(i, 5, 641));
+      const value = Math.round(18 + hash2(i, 2, 553) * 26);
+      const hue = 71 + hash2(i, 3, 551) * 22;
       ctx.save();
-      ctx.translate(lx, ly);
-      ctx.rotate(rot);
-
-      ctx.fillStyle = leafColors[colorIdx];
+      ctx.translate(x, y);
+      ctx.rotate(a);
+      ctx.fillStyle = `hsl(${hue}, 39%, ${value}%)`;
       ctx.beginPath();
-      ctx.moveTo(-leafLen * 0.5, 0);
-      ctx.quadraticCurveTo(0, -leafWid, leafLen * 0.55, 0);
-      ctx.quadraticCurveTo(0, leafWid, -leafLen * 0.5, 0);
-      ctx.closePath();
+      ctx.moveTo(0, 0);
+      ctx.bezierCurveTo(.3 * l, -w, .66 * l, -.49 * w, l, 0);
+      ctx.quadraticCurveTo(.45 * l, w, 0, 0);
       ctx.fill();
-
-      ctx.strokeStyle = 'rgba(255, 255, 210, 0.14)';
-      ctx.lineWidth = 1.4;
+      ctx.fillStyle = 'rgba(15,31,20,0.25)';
       ctx.beginPath();
-      ctx.moveTo(-leafLen * 0.4, 0);
-      ctx.lineTo(leafLen * 0.4, 0);
-      ctx.stroke();
-
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(.45 * l, w, l, 0);
+      ctx.fill();
       ctx.restore();
-    }
+    });
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;

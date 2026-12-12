@@ -25,6 +25,9 @@ const SKY_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uNightFactor;
   uniform float uLightning;
+  uniform sampler2D uDayPanorama;
+  uniform bool uHasPanorama;
+  uniform bool uBaking;
 
   float hash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -57,6 +60,24 @@ const SKY_FRAG = /* glsl */ `
     vec3 d = normalize(vWorldDir);
     float h = max(d.y, 0.0);
     float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+
+    if (uHasPanorama && uNightFactor < 0.5) {
+      // 将全景中的太阳（横坐标 0.595、仰角 48°）对齐实际投影方向。
+      vec2 east = normalize(uSunDir.xz);
+      float azimuth = atan(dot(d.xz, vec2(-east.y, east.x)), dot(d.xz, east));
+      float elevation = atan(h * 1.11 * length(uSunDir.xz), length(d.xz) * uSunDir.y);
+      vec2 uv = vec2(0.595 + azimuth / 6.2831853, 0.5 + elevation / 3.14159265);
+      vec3 clouds = texture2D(uDayPanorama, uv).rgb;
+      // 直射光由方向光承担，限制环境贴图中的太阳峰值，防止重复照明。
+      vec3 skyColor = min(clouds * vec3(2.15, 2.1, 2.02), vec3(9.0));
+      skyColor += vec3(0.65, 0.45, 0.24) * pow(sunDot, 7.0);
+      skyColor = mix(vec3(1.15, 1.08, 0.95), skyColor, smoothstep(0.0, 0.16, h));
+      // 下半球只参与地面反弹和窗户倒影，不把整片天空反射到檐底。
+      vec3 ground = vec3(0.065, 0.059, 0.046);
+      if (uBaking) skyColor = mix(ground, skyColor, smoothstep(-0.12, 0.01, d.y));
+      gl_FragColor = vec4(skyColor, 1.0);
+      return;
+    }
 
     vec3 sky = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.22, h));
     sky = mix(sky, uZenithColor, smoothstep(0.16, 0.72, h));
@@ -185,11 +206,12 @@ export class AtmosphereSystem {
   private lightningCountdown = 11.0;
   private lightningStrength = 0;
 
-  public readonly daySunDir = new THREE.Vector3(-0.89, 0.32, 0.30).normalize();
+  public readonly daySunDir = new THREE.Vector3(-0.87, 0.43, 0.49).normalize();
   public readonly nightMoonDir = new THREE.Vector3(-0.48, 0.55, -0.68).normalize();
 
-  constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer) {
+  constructor(scene: THREE.Scene, renderer: THREE.WebGLRenderer, private readonly panorama?: THREE.Texture) {
     this.scene = scene;
+    if (panorama) panorama.wrapS = THREE.RepeatWrapping;
     this.pmremGenerator = new THREE.PMREMGenerator(renderer);
     this.pmremGenerator.compileEquirectangularShader();
 
@@ -199,6 +221,9 @@ export class AtmosphereSystem {
       side: THREE.BackSide,
       depthWrite: false,
       uniforms: {
+        uDayPanorama: { value: panorama ?? null },
+        uHasPanorama: { value: !!panorama },
+        uBaking: { value: true },
         uSunDir: { value: this.daySunDir.clone() },
         uZenithColor: { value: new THREE.Color(0x1f5ea8) },
         uMidColor: { value: new THREE.Color(0x87a4ba) },
@@ -211,7 +236,7 @@ export class AtmosphereSystem {
     });
     this.skyMesh = new THREE.Mesh(new THREE.SphereGeometry(520, 28, 18), this.skyMat);
     this.skyMesh.frustumCulled = false;
-    this.skyMesh.renderOrder = -10;
+    this.skyMesh.renderOrder = 100;
     this.scene.add(this.skyMesh);
 
     // 启动时一次性预烘焙白天与黑夜两套环境反射贴图，切换模式 0ms 零卡顿
@@ -219,6 +244,7 @@ export class AtmosphereSystem {
     this.nightEnvTarget = this.bakeSkyEnvMap();
     this.setSkyUniformsForMode('day');
     this.dayEnvTarget = this.bakeSkyEnvMap();
+    this.skyMat.uniforms.uBaking.value = false;
 
     this.streetConeMat = new THREE.ShaderMaterial({
       vertexShader: VOLUMETRIC_CONE_VERT,
@@ -403,6 +429,7 @@ export class AtmosphereSystem {
     this.setSkyUniformsForMode(mode);
     // 直接切换预烘焙好的环境贴图（0ms，不再同步卡顿烘焙）
     this.scene.environment = isNight ? this.nightEnvTarget.texture : this.dayEnvTarget.texture;
+    this.scene.environmentIntensity = isNight ? 0.85 : 0.39;
 
     this.nightVisualsRoot.visible = isNight;
     this.rainLines.visible = isNight;
@@ -524,6 +551,7 @@ export class AtmosphereSystem {
   }
 
   public dispose(): void {
+    this.panorama?.dispose();
     this.dayEnvTarget.dispose();
     this.nightEnvTarget.dispose();
     this.pmremGenerator.dispose();

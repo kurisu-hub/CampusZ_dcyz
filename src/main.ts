@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { CAMPUS_CONFIG, MEMORY_POINTS, PLAYER_CONFIG } from './config';
 import { CampusScene } from './scene/CampusScene';
-import { ProceduralPBR } from './scene/ProceduralPBR';
+import { loadSurface, ProceduralPBR } from './scene/ProceduralPBR';
 import { GpuPBRGenerator } from './scene/GpuPBRGenerator';
 import { CampusBuilder } from './scene/CampusBuilder';
 import { MainGateBuilder } from './scene/MainGateBuilder';
@@ -43,11 +44,20 @@ async function bootstrap(): Promise<void> {
 
   await reportStartup('正在准备 3D 渲染和校园材质…');
   // 1. 初始化场景、相机、AgX 渲染管线与大气天空
-  const campusScene = new CampusScene(canvasContainer);
+  const [sky, asphalt, pavers, bark] = await Promise.all([
+    new RGBELoader().loadAsync('/materials/outdoor/day.hdr').catch((err) => {
+      console.warn('[Campus] 天空全景不可用，改用程序天空。', err);
+      return undefined;
+    }),
+    loadSurface('asphalt_02'),
+    loadSurface('square_concrete_pavers'),
+    loadSurface('japanese_camphor_bark'),
+  ]);
+  const campusScene = new CampusScene(canvasContainer, sky);
 
-  // 2. 初始化全套程序化 PBR 纹理库 + Saltline 同款 GPU 1024x1024 GLSL 纹理烘焙器
-  const pbr = new ProceduralPBR(campusScene.renderer);
-  const gpuPbr = new GpuPBRGenerator(campusScene.renderer);
+  // 2. 道路和树皮优先用扫描材质，缺失的表面再由原生成器补齐。
+  const pbr = new ProceduralPBR(campusScene.renderer, bark);
+  const gpuPbr = new GpuPBRGenerator(campusScene.renderer, { asphalt, pavers });
 
   // 3. Web Audio 战斗音效器
   const sfx = new SoundEffects();

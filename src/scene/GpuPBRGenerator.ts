@@ -383,7 +383,7 @@ export class GpuPBRGenerator {
   public readonly pavers: PBRTextureSet;
   public readonly plaster: PBRTextureSet;
 
-  constructor(renderer: THREE.WebGLRenderer) {
+  constructor(renderer: THREE.WebGLRenderer, private readonly scans: { asphalt?: PBRTextureSet; pavers?: PBRTextureSet } = {}) {
     const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const quadGeo = new THREE.PlaneGeometry(2, 2);
     const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -477,17 +477,17 @@ export class GpuPBRGenerator {
       surfMat.dispose();
 
       return {
-        map: albedoRT.texture as unknown as THREE.CanvasTexture,
-        normalMap: normalRT.texture as unknown as THREE.CanvasTexture,
-        roughnessMap: roughRT.texture as unknown as THREE.CanvasTexture,
+        map: albedoRT.texture,
+        normalMap: normalRT.texture,
+        roughnessMap: roughRT.texture,
       };
     };
 
     this.whiteGranite = bakeSet(WHITE_GRANITE_CLADDING_FRAG, 1024, 2.5, 0.68, 0.34);
     this.brick = bakeSet(BRICK_ALBEDO_HEIGHT_FRAG, 1024, 3.2, 0.84, 0.28);
     this.concrete = bakeSet(CONCRETE_ALBEDO_HEIGHT_FRAG, 1024, 2.4, 0.80, 0.30);
-    this.asphalt = bakeSet(ASPHALT_ALBEDO_HEIGHT_FRAG, 1024, 2.2, 0.86, 0.34);
-    this.pavers = bakeSet(PAVERS_ALBEDO_HEIGHT_FRAG, 1024, 2.8, 0.76, 0.32);
+    this.asphalt = scans.asphalt ?? bakeSet(ASPHALT_ALBEDO_HEIGHT_FRAG, 1024, 0.7, 0.86, 0.34);
+    this.pavers = scans.pavers ?? bakeSet(PAVERS_ALBEDO_HEIGHT_FRAG, 1024, 1.1, 0.76, 0.32);
     this.plaster = bakeSet(PLASTER_ALBEDO_HEIGHT_FRAG, 1024, 2.1, 0.84, 0.26);
 
     renderer.toneMapping = prevToneMapping;
@@ -500,6 +500,9 @@ export class GpuPBRGenerator {
   }
 
   public dispose(): void {
+    for (const set of Object.values(this.scans)) {
+      if (set) Object.values(set).forEach((texture: THREE.Texture) => texture.dispose());
+    }
     for (const rt of this.targets) {
       rt.dispose();
     }

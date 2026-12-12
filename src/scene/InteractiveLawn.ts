@@ -151,6 +151,10 @@ export class InteractiveLawn {
       envMapIntensity: 0.35,
     });
     material.onBeforeCompile = (shader) => {
+      // 双面草叶的背面也能透过天空光，向上混合法线避免近处出现成片黑色叶尖。
+      shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
+        #include <normal_fragment_begin>
+        normal = normalize(normal * 0.56 + mat3(viewMatrix) * vec3(0.0, 0.83, 0.0));`);
       shader.uniforms.uGrassTime = time;
       shader.uniforms.uGrassWalker = this.walker;
       shader.uniforms.uGrassSteps = this.footsteps;

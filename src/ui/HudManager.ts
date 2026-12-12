@@ -257,6 +257,12 @@ export class HudManager {
     // 夜晚波次、剩余僵尸与生命值面板
     this.nightStatsPanel.classList.toggle('hidden', !isNight);
     this.healthPanel.classList.toggle('hidden', !isNight);
+    // 快速切回白天时，立即撤下还在计时的夜间提示。
+    if (!isNight && this.waveBannerTimer !== null) {
+      window.clearTimeout(this.waveBannerTimer);
+      this.waveBannerTimer = null;
+      this.waveBannerEl.classList.remove('visible');
+    }
     this.waveNumberEl.textContent = String(state.wave);
     this.remainingZombiesEl.textContent = `${state.remainingInWave} / ${state.waveTotal}`;
     this.killCountEl.textContent = String(state.kills);
@@ -285,7 +291,7 @@ export class HudManager {
     this.pauseResumeBtn.textContent = this.hasStartedOnce ? '继续游戏' : '开始探索';
     this.pauseModeHintEl.textContent = isNight
       ? '当前模式：黑夜 · 校园打僵尸（手电筒 + 左键射击）'
-      : '当前模式：白天 · 回忆母校（靠近光柱触发回忆卡片）';
+      : '当前模式：白天 · 回忆母校（靠近地面光环触发回忆卡片）';
     this.pauseToggleModeBtn.textContent = isNight
       ? '切换至白天 · 回忆母校模式'
       : '切换至黑夜 · 校园打僵尸模式';
@@ -306,6 +312,7 @@ export class HudManager {
     }
     this.waveBannerTimer = window.setTimeout(() => {
       this.waveBannerEl.classList.remove('visible');
+      this.waveBannerTimer = null;
     }, durationMs);
   }
 

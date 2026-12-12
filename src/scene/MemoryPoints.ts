@@ -26,9 +26,9 @@ const HALO_FRAG = /* glsl */ `
     vec2 p = vUv - 0.5;
     float r = length(p) * 2.0;
     // 细窄柔和地面能量光环 + 脉动内圈
-    float outerRing = exp(-pow((r - 0.86) * 11.0, 2.0));
+    float outerRing = exp(-pow((r - 0.86) * 29.0, 2.0));
     float innerPulse = exp(-pow((r - fract(uTime * 0.45) * 0.85) * 9.0, 2.0)) * (1.0 - r);
-    float alpha = (outerRing * 0.65 + innerPulse * 0.35) * smoothstep(1.0, 0.92, r);
+    float alpha = (outerRing * 0.6 + innerPulse * 0.13) * (1.0 - smoothstep(0.92, 1.0, r));
     gl_FragColor = vec4(uColor, alpha * 0.85);
   }
 `;
@@ -48,7 +48,7 @@ export class MemoryPoints {
 
     const ringGeo = new THREE.PlaneGeometry(3.4, 3.4);
     ringGeo.rotateX(-Math.PI / 2);
-    const crystalGeo = new THREE.OctahedronGeometry(0.28, 0);
+    const crystalGeo = new THREE.OctahedronGeometry(0.17, 0);
 
     for (const point of points) {
       const group = new THREE.Group();
@@ -76,10 +76,11 @@ export class MemoryPoints {
         roughness: 0.18,
         metalness: 0.75,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.79,
+        depthWrite: false,
       });
       const crystal = new THREE.Mesh(crystalGeo, crystalMat);
-      crystal.position.y = 1.65;
+      crystal.position.y = 1.14;
       crystal.scale.set(0.8, 1.35, 0.8);
       group.add(crystal);
 
@@ -110,13 +111,16 @@ export class MemoryPoints {
 
     for (let i = 0; i < this.markers.length; i++) {
       const m = this.markers[i];
-      m.crystal.position.y = 1.65 + Math.sin(this.elapsed * 2.1 + i) * 0.14;
+      m.crystal.position.y = 1.14 + Math.sin(this.elapsed * 2.1 + i) * 0.08;
       m.crystal.rotation.y += delta * 1.1;
       m.ringMat.uniforms.uTime.value = this.elapsed + i * 0.4;
 
       const dx = playerPos.x - m.data.position.x;
       const dz = playerPos.z - m.data.position.z;
       const distSq = dx * dx + dz * dz;
+      // 走近后保留地面提示，缩小悬浮标记以免遮住视野。
+      const scale = THREE.MathUtils.smoothstep(distSq, 1, 16);
+      m.crystal.scale.set(.8 * scale, 1.35 * scale, .8 * scale);
       const radiusSq = m.data.radius * m.data.radius;
 
       if (distSq <= radiusSq && distSq < closestDistSq) {

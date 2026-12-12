@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { GameMode } from '../types';
+import { buildCamphor } from './CamphorTree';
 import { InteractiveLawn } from './InteractiveLawn';
 import type { ProceduralPBR } from './ProceduralPBR';
 
@@ -28,7 +29,7 @@ interface TreePlacement {
 
 /**
  * 校园高精植被与飘扬校旗系统：
- * - 多叉分枝树干（法线贴图树皮）+ 镂空交叉叶簇树冠（GPU 风吹微动 + 斑驳树影）
+ * - 多叉分枝树干（法线贴图树皮）+ 弯曲叶簇树冠（GPU 风吹微动 + 斑驳树影）
  * - 花园与绿地 3D 摇曳草丛（InstancedMesh 高性能渲染）
  * - 正大门与校训石旁的有机灌木花丛
  * - 旗杆顶部随风飘扬的 3D 布料校旗（行波顶点着色器）
@@ -37,15 +38,13 @@ export class VegetationSystem {
   private readonly root = new THREE.Group();
   private readonly pbr: ProceduralPBR;
 
-  private trunkMesh!: THREE.InstancedMesh;
-  private canopyMesh!: THREE.InstancedMesh;
+  private readonly canopies: THREE.InstancedMesh[] = [];
   private grassMesh!: THREE.InstancedMesh;
   private flagMesh!: THREE.Mesh;
   private readonly interactiveLawn: InteractiveLawn;
 
   private readonly windUniforms = {
     uTime: { value: 0 },
-    uNightDim: { value: 0 },
   };
 
   private readonly disposables: Array<{ dispose: () => void }> = [];
@@ -62,6 +61,7 @@ export class VegetationSystem {
     ), environment, this.windUniforms.uTime);
     this.disposables.push(this.interactiveLawn);
     this.buildTreesAndShrubs();
+    this.buildLeafLitter();
     this.buildGrassTufts();
     this.buildAnimatedFlag();
 
@@ -92,7 +92,7 @@ export class VegetationSystem {
     for (let x = 184; x < 360; x += 22) {
       for (let y = 268; y < 382; y += 24) {
         if (x >= 240 && x <= 308 && y >= 262 && y <= 312) continue;
-        if (x >= 264 && x <= 286 && y >= 292) continue;
+        if (x >= 252 && x <= 302 && y >= 292) continue;
         if (y >= 274 && y <= 298 && x >= 298) continue;
         addTreePx(x + (rand() - 0.5) * 8, y + (rand() - 0.5) * 8, 0.92 + rand() * 0.42);
       }
@@ -110,222 +110,206 @@ export class VegetationSystem {
     // 5. 中轴林荫道 & 篮球场西侧行道树
     for (let y = 85; y < 385; y += 32) {
       if (y >= 235 && y <= 262) continue;
-      addTreePx(376, y, 0.95 + rand() * 0.15);
+      if (y < 235) addTreePx(376, y, 0.95 + rand() * 0.15);
       addTreePx(510, y, 0.95 + rand() * 0.15);
     }
 
-    // === A. 构建带 4 根斜向主枝的多叉树干几何体 ===
-    const trunkParts: THREE.BufferGeometry[] = [];
-    const mainTrunk = new THREE.CylinderGeometry(0.16, 0.28, 3.3, 8, 2);
-    mainTrunk.translate(0, 1.65, 0);
-    trunkParts.push(mainTrunk);
-
-    const rootFlare = new THREE.CylinderGeometry(0.28, 0.42, 0.55, 8);
-    rootFlare.translate(0, 0.27, 0);
-    trunkParts.push(rootFlare);
-
-    const branchAngles = [0.2, 1.75, 3.3, 4.9];
-    branchAngles.forEach((ang, idx) => {
-      const len = 1.65 + (idx % 2) * 0.35;
-      const br = new THREE.CylinderGeometry(0.06, 0.13, len, 6);
-      br.translate(0, len * 0.5, 0);
-      br.rotateZ(0.55 + (idx % 2) * 0.12);
-      br.rotateY(ang);
-      br.translate(0, 2.35 + (idx % 2) * 0.3, 0);
-      trunkParts.push(br);
-    });
-
-    const trunkGeo = mergeGeometries(trunkParts, false);
-    trunkParts.forEach((g) => g.dispose());
-    this.disposables.push(trunkGeo);
+    // 入口两侧留出门匾视线，园道内侧的树与行人路径错开。
+    const tree = (x: number, z: number, scale: number) => {
+      placements.push({ x, z, scale, yaw: rand() * 2 * Math.PI });
+    };
+    for (const side of [-1, 1]) {
+      tree(-40.7 + side * 16.1, 93, 1.37);
+      tree(-40.7 + side * 18.3, 99, 1.13);
+      for (let i = 0; i < 5; i++) {
+        tree(-101.75 + side * (7.7 + rand()), 44.4 + i * 9.4 + rand(), .89 + rand() * .41);
+      }
+      for (let i = 0; i < 4; i++) {
+        tree(-82 + i * 9.7, 31.1 + side * (6.1 + rand() * .52), .94 + rand() * .24);
+      }
+    }
+    for (const z of [17.6, 36.8, 45.9, 55.3, 61]) tree(-48.65, z, 1.03 + rand() * .27);
+    for (const z of [18.6, 28.5, 60.5]) tree(-34.06, z, .85 + rand() * .19);
+    for (const x of [-146, -134, -121, -83, -69, -56]) tree(x, 17.85, 1 + rand() * .25);
+    tree(-65.8, -44.1, 1.06);
+    tree(-107.1, -38.8, 1.15);
+    for (let x = -66; x < -18; x += 6) tree(x, -108 + rand() * 4, 1.23 + rand() * .51);
 
     const trunkMat = new THREE.MeshStandardMaterial({
-      map: this.pbr.bark.map,
-      normalMap: this.pbr.bark.normalMap,
-      normalScale: new THREE.Vector2(1.4, 1.4),
-      roughnessMap: this.pbr.bark.roughnessMap,
-      roughness: 0.92,
-      metalness: 0.0,
+      color: 0x90887d, map: this.pbr.bark.map,
+      normalMap: this.pbr.bark.normalMap, normalScale: new THREE.Vector2(.86, .86),
+      roughnessMap: this.pbr.bark.roughnessMap, roughness: .96,
     });
-    this.disposables.push(trunkMat);
-
-    this.trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, placements.length);
-    this.trunkMesh.castShadow = true;
-    this.trunkMesh.receiveShadow = true;
-    this.trunkMesh.name = 'no_collider_TreeTrunks';
-
-    const dummy = new THREE.Object3D();
-    placements.forEach((p, idx) => {
-      dummy.position.set(p.x, 0, p.z);
-      dummy.rotation.set(0, p.yaw, 0);
-      dummy.scale.set(p.scale, p.scale, p.scale);
-      dummy.updateMatrix();
-      this.trunkMesh.setMatrixAt(idx, dummy.matrix);
-    });
-    this.trunkMesh.instanceMatrix.needsUpdate = true;
-    this.root.add(this.trunkMesh);
-
-    // === B. 构建由多张交叉镂空叶簇组成的立体蓬松树冠（+ 大门/校训石灌木丛） ===
-    // 交叉双面片叶簇单元（兼顾多角度立体感与 WebGL 填充率性能）
-    const p1 = new THREE.PlaneGeometry(2.25, 2.25);
-    const p2 = new THREE.PlaneGeometry(2.25, 2.25);
-    p2.rotateY(Math.PI * 0.5);
-    const clusterGeo = mergeGeometries([p1, p2], false);
-    p1.dispose();
-    p2.dispose();
-    this.disposables.push(clusterGeo);
-
+    // 提升主枝与根部的层次，根颈的阴影过渡跟随树干自身的高度和缩放。
+    trunkMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying float vRoot;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          vRoot = mix(0.34, 1.0, smoothstep(0.0, 0.83, position.y));`);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying float vRoot;')
+        .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb *= vRoot;');
+    };
     const canopyMat = new THREE.MeshStandardMaterial({
-      map: this.pbr.leafClusterMap,
-      alphaTest: 0.42,
-      side: THREE.DoubleSide,
-      roughness: 0.8,
-      metalness: 0.0,
+      map: this.pbr.leafClusterMap, alphaTest: .29, side: THREE.DoubleSide, roughness: .94,
     });
-
-    // GPU 微风摇曳顶点动画
     canopyMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = this.windUniforms.uTime;
       shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           uniform float uTime;`
-        )
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-           vec4 instOrigin = vec4(0.0, 0.0, 0.0, 1.0);
-           #ifdef USE_INSTANCING
-             instOrigin = instanceMatrix * instOrigin;
-           #endif
-           float phase = instOrigin.x * 0.23 + instOrigin.z * 0.19;
-           float sway = sin(uTime * 1.65 + phase) * 0.085 + sin(uTime * 3.1 + phase * 1.7) * 0.03;
-           transformed.x += sway * (uv.y * 0.8 + 0.2);
-           transformed.z += cos(uTime * 1.35 + phase) * 0.055 * (uv.y * 0.8 + 0.2);`
-        );
+        .replace('#include <common>', '#include <common>\nuniform float uTime;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          vec3 world = (instanceMatrix * vec4(position, 1.0)).xyz;
+          float phase = dot(world.xz, vec2(0.39, 0.26)) + world.y * 0.83;
+          float gust = sin(phase + 1.45 * uTime) * 0.056 + sin(phase * 2.5 + uTime * 3.6) * 0.017;
+          transformed.x += gust * smoothstep(0.1, 6.0, position.y);
+          transformed.z += 0.012 * cos(phase * 3.7 + uTime * 2.1) * uv.y;`);
+      // 法线代表整簇的外轮廓，背面也应使用朝外法线，薄叶在背光下保留少量透光。
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal *= faceDirection;')
+        .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+          reflectedLight.indirectDiffuse *= 1.22;
+          reflectedLight.directSpecular *= 0.21;`);
     };
-    canopyMat.customProgramCacheKey = () => 'campus-foliage-wind';
-    this.disposables.push(canopyMat);
-
-    // 树冠深度材质，确保地面投射真实镂空树叶斑驳阴影！
-    const canopyDepthMat = new THREE.MeshDepthMaterial({
-      depthPacking: THREE.RGBADepthPacking,
-      map: this.pbr.leafClusterMap,
-      alphaTest: 0.42,
+    const depth = new THREE.MeshDepthMaterial({
+      depthPacking: THREE.RGBADepthPacking, map: this.pbr.leafClusterMap, alphaTest: canopyMat.alphaTest,
     });
-    this.disposables.push(canopyDepthMat);
+    this.disposables.push(trunkMat, canopyMat, depth);
+    const dummy = new THREE.Object3D();
 
-    // 每棵树生成 16 个错落叶簇 + 门前花坛/校训石灌木丛
-    const clustersPerTree = 16;
-    const shrubClusters: Array<{ x: number; y: number; z: number; s: number; c: THREE.Color }> = [];
-
-    // 正大门两侧花坛灌木（替代以前的绿色矩形方块）
-    for (const side of [-1, 1]) {
-      const base = pxToWorldXZ(389, 405);
-      const fx = base.x + side * 12.2;
-      const fz = base.z + 4.6;
-      for (let k = -2; k <= 2; k++) {
-        shrubClusters.push({
-          x: fx + k * 1.25 + (rand() - 0.5) * 0.3,
-          y: 0.92 + rand() * 0.2,
-          z: fz + (rand() - 0.5) * 0.55,
-          s: 0.48 + rand() * 0.16,
-          c: new THREE.Color().setHSL(0.28 + rand() * 0.05, 0.42, 0.38 + rand() * 0.12),
-        });
+    const addInstances = (geo: THREE.BufferGeometry, count: number, name: string, woody = false) => {
+      const mesh = new THREE.InstancedMesh(geo, woody ? trunkMat : canopyMat, count);
+      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.name = 'no_collider_' + name;
+      if (!woody) {
+        mesh.customDepthMaterial = depth;
+        this.canopies.push(mesh);
       }
-    }
-    // 校训石底座两侧装饰灌木
-    const mottoPos = pxToWorldXZ(368, 376);
-    for (let k = 0; k < 8; k++) {
-      const side = k < 4 ? -1 : 1;
-      shrubClusters.push({
-        x: mottoPos.x + side * (2.6 + (k % 4) * 0.45),
-        y: 0.85 + rand() * 0.22,
-        z: mottoPos.z + (rand() - 0.5) * 1.8,
-        s: 0.42 + rand() * 0.14,
-        c: new THREE.Color().setHSL(0.27 + rand() * 0.05, 0.44, 0.36 + rand() * 0.12),
+      this.disposables.push(geo, mesh);
+      this.root.add(mesh);
+      return mesh;
+    };
+
+    for (const [variant, spread] of [.86, 1.04, 1.17].entries()) {
+      const group = placements.filter((_, i) => i % 3 === variant);
+      const { bark, foliage } = buildCamphor(rand, spread);
+      const trunks = addInstances(bark, group.length, 'TreeTrunks', true);
+      const crowns = addInstances(foliage, group.length, 'TreeCanopies');
+      const color = new THREE.Color();
+      group.forEach((p, i) => {
+        dummy.position.set(p.x, 0, p.z);
+        dummy.rotation.set(0, p.yaw, 0);
+        dummy.scale.set(p.scale, p.scale * (.88 + rand() * .28), p.scale * (.87 + rand() * .22));
+        dummy.updateMatrix();
+        trunks.setMatrixAt(i, dummy.matrix);
+        crowns.setMatrixAt(i, dummy.matrix);
+        color.setRGB(.72 + rand() * .47, .79 + rand() * .27, .62 + rand() * .39);
+        crowns.setColorAt(i, color);
       });
     }
 
-    const totalCanopyCount = placements.length * clustersPerTree + shrubClusters.length;
-    this.canopyMesh = new THREE.InstancedMesh(clusterGeo, canopyMat, totalCanopyCount);
-    this.canopyMesh.customDepthMaterial = canopyDepthMat;
-    this.canopyMesh.castShadow = true;
-    this.canopyMesh.receiveShadow = true;
-    this.canopyMesh.name = 'no_collider_TreeCanopies';
-
-    let cursor = 0;
-    const tmpColor = new THREE.Color();
-
-    // 分布模板：下层阴影暗绿 -> 中层饱满 -> 顶冠阳光浅绿
-    const crownOffsets: Array<[number, number, number, number, number]> = [
-      // [dx, dy, dz, scale, brightness]
-      [0.0, 4.9, 0.0, 1.15, 1.14],
-      [-0.95, 4.35, 0.55, 1.05, 1.06],
-      [0.95, 4.4, 0.45, 1.02, 1.08],
-      [0.2, 4.3, -1.0, 1.04, 1.04],
-      [-0.75, 4.2, -0.75, 0.98, 1.0],
-      [0.85, 4.15, -0.65, 1.0, 1.02],
-      [-1.45, 3.6, 0.0, 0.96, 0.92],
-      [1.45, 3.65, 0.15, 0.95, 0.94],
-      [0.0, 3.6, 1.4, 0.98, 0.96],
-      [-0.1, 3.55, -1.45, 0.94, 0.9],
-      [-0.95, 3.3, 1.05, 0.92, 0.86],
-      [1.0, 3.35, 0.95, 0.9, 0.88],
-      [-0.95, 3.25, -1.0, 0.88, 0.82],
-      [0.95, 3.2, -1.05, 0.88, 0.84],
-      [0.0, 3.15, 0.0, 0.95, 0.78],
-      [0.35, 5.15, 0.25, 0.85, 1.18],
-    ];
-
-    for (const p of placements) {
-      const cosY = Math.cos(p.yaw);
-      const sinY = Math.sin(p.yaw);
-      const treeHueShift = (rand() - 0.5) * 0.05;
-
-      for (let k = 0; k < crownOffsets.length; k++) {
-        const [ox, oy, oz, cs, bright] = crownOffsets[k];
-        const rx = (ox * cosY - oz * sinY) * p.scale;
-        const rz = (ox * sinY + oz * cosY) * p.scale;
-
-        dummy.position.set(p.x + rx, oy * p.scale, p.z + rz);
-        dummy.rotation.set(
-          (rand() - 0.5) * 0.5,
-          rand() * Math.PI * 2,
-          (rand() - 0.5) * 0.5
-        );
-        const s = cs * p.scale * (0.9 + rand() * 0.22);
-        dummy.scale.set(s, s * (0.85 + rand() * 0.25), s);
-        dummy.updateMatrix();
-
-        this.canopyMesh.setMatrixAt(cursor, dummy.matrix);
-        tmpColor.setHSL(0.28 + treeHueShift, 0.38, 0.44 * bright);
-        this.canopyMesh.setColorAt(cursor, tmpColor);
-        cursor++;
+    // 用低矮的灌木收住草坪边界，在路口、台阶、校训石前保留开口。
+    const shrubs: Array<[number, number, number, number, number]> = [];
+    const shrub = (x: number, y: number, z: number, size: number, tint = 0xb0bd84) => {
+      shrubs.push([x, y, z, size, tint]);
+    };
+    const hedge = (x: number, z: number, dx: number, dz: number, y = 0) => {
+      const count = Math.ceil(Math.hypot(dx, dz) / .42);
+      for (let i = 0; i <= count; i++) {
+        const t = i / count;
+        shrub(x + dx * t + rand() * .26, y, z + dz * t + rand() * .26, .73 + rand() * .49,
+          i % 13 < 4 ? 0xc9af77 : 0xa4c086);
       }
+    };
+    for (const side of [-1, 1]) {
+      hedge(-40.7 + side * 10.9, 100.3, side * 5, 0, .12);
+      hedge(-40.7 + side * 11, 99.55, side * 5, 0, .12);
+      hedge(-101.8 + side * 6.35, 41.3, 0, 24.1);
+      hedge(-101.8 + side * 6.35, 68.9, 0, 18.4);
+      hedge(-86.9, 31.05 + side * 4.64, 38.5, 0);
+      hedge(-101.8 + side * 7.5, 16.1, side * 43, 0);
+      hedge(-52.25 + side * 2.65, 82, 0, 2.58, .57);
     }
-
-    for (const sh of shrubClusters) {
-      dummy.position.set(sh.x, sh.y, sh.z);
-      dummy.rotation.set((rand() - 0.5) * 0.3, rand() * Math.PI * 2, (rand() - 0.5) * 0.3);
-      dummy.scale.set(sh.s, sh.s * 0.85, sh.s);
+    hedge(-47.65, 36, 0, 25.3);
+    hedge(-47.65, 16.4, 0, 9.3);
+    hedge(-57.16, 72, 0, 15.8);
+    hedge(-34.41, 36, 0, 25.3);
+    for (let i = 0; i < 295; i++) {
+      const angle = 2.4 * i;
+      const r = Math.sqrt(i / 295) * 6.1;
+      shrub(-86.9 + r * Math.sin(angle), .46, -45.375 + r * Math.cos(angle),
+        1.75 - .135 * r + rand() * .25, r < 3.3 ? 0xf28d5c : r < 4.1 ? 0xffdf83 : 0x96ad78);
+    }
+    const sprays = Array.from({ length: 5 }, (_, k) => {
+      const plane = new THREE.PlaneGeometry(1.48, 1.17, 2, 2);
+      plane.rotateX(-.3 - k * .24);
+      plane.translate(0, .44, .2);
+      return plane.rotateY(2.4 * k);
+    });
+    const bushes = addInstances(mergeGeometries(sprays, false), shrubs.length, 'GardenShrubs');
+    sprays.forEach((plane) => plane.dispose());
+    const tint = new THREE.Color();
+    shrubs.forEach(([x, y, z, s, rgb], i) => {
+      dummy.position.set(x, y, z);
+      dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+      dummy.scale.set(s, s * .94, s);
       dummy.updateMatrix();
-      this.canopyMesh.setMatrixAt(cursor, dummy.matrix);
-      this.canopyMesh.setColorAt(cursor, sh.c);
-      cursor++;
-    }
-
-    this.canopyMesh.instanceMatrix.needsUpdate = true;
-    if (this.canopyMesh.instanceColor) {
-      this.canopyMesh.instanceColor.needsUpdate = true;
-    }
-    this.root.add(this.canopyMesh);
+      bushes.setMatrixAt(i, dummy.matrix);
+      bushes.setColorAt(i, tint.setHex(rgb).multiplyScalar(1.8 + rand() * .8));
+    });
   }
 
-  /**
-   * 在南大门草坪、花园林荫地与科技楼草坪撒播 1,600 簇随风摇曳的 3D 野草丛
-   */
+  /** 用折起的叶脊接住侧光，落叶以小簇分布在路缘。 */
+  private buildLeafLitter(): void {
+    const rand = seededRand(617);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      -.067, 0, 0, -.018, .004, .028, .038, .001, .015, .073, .009, 0,
+      .035, .004, -.016, -.021, .002, -.025, -.004, .012, 0,
+    ], 3));
+    geometry.setIndex([0, 1, 6, 1, 2, 6, 2, 3, 6, 3, 4, 6, 4, 5, 6, 5, 0, 6]);
+    geometry.computeVertexNormals();
+    const material = new THREE.MeshStandardMaterial({ roughness: .89, side: THREE.DoubleSide });
+    const palette = [0x896333, 0xb48842, 0x805031, 0xc3a14c, 0x756739, 0x94672f, 0x695332];
+    const transform = new THREE.Object3D();
+    const color = new THREE.Color();
+    // 路段沿 X 或 Z 轴延伸。inward 指向路面，避免把落叶散到路缘石背后。
+    const segments: Array<[x: number, y: number, z: number, dx: number, dz: number, inward: number]> = [];
+    for (const sign of [-1, 1]) {
+      segments.push(
+        [-40.7 + sign * 5.76, .074, 36, 0, 25, -sign],
+        [-40.7 + sign * 5.76, .074, 16, 0, 10, -sign],
+        [-101.75 + sign * 5.16, .125, 41, 0, 45, -sign],
+        [-86, .125, 31.08 + sign * 3.57, 38, 0, -sign],
+        [-40.7 + sign * 11.8, .125, 101.42, sign * 3.7, 0, 1],
+      );
+    }
+    const count = segments.reduce((n, [, , , dx, dz]) => n + Math.ceil(Math.hypot(dx, dz) * 5), 0);
+    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    mesh.name = 'no_collider_FallenLeaves';
+    mesh.receiveShadow = true;
+    let index = 0;
+    for (const [x, y, z, dx, dz, inward] of segments) {
+      const n = Math.ceil(Math.hypot(dx, dz) * 5);
+      let t = rand();
+      for (let j = 0; j < n; j++) {
+        if (rand() < .28) t = rand();
+        const f = THREE.MathUtils.clamp(t + (rand() - .5) * .055, 0, 1);
+        const drift = Math.pow(rand(), 3) * 1.45 * inward;
+        const px = x + dx * f + (dx ? 0 : drift);
+        const pz = z + dz * f + (dz ? 0 : drift);
+        transform.position.set(px, y + rand() * .003, pz);
+        transform.rotation.y = rand() * Math.PI * 2;
+        transform.scale.setScalar(.49 + rand() * .72);
+        transform.updateMatrix();
+        mesh.setMatrixAt(index, transform.matrix);
+        mesh.setColorAt(index++, color.setHex(palette[Math.floor(rand() * palette.length)]));
+      }
+    }
+    this.disposables.push(mesh, geometry, material);
+    this.root.add(mesh);
+  }
+
+  /** 在没有交互式草坪的区域撒播随风摇曳的野草。 */
   private buildGrassTufts(): void {
     const rand = seededRand(88421);
 
@@ -398,6 +382,7 @@ export class VegetationSystem {
         if (px >= 240 && px <= 306 && py >= 266 && py <= 306) continue;
         if (px >= 266 && px <= 284 && py >= 294) continue;
         if (py >= 278 && py <= 296 && px >= 298) continue;
+        if (px >= 400 && px <= 510 && py <= 272) continue;
         if (px >= 360 && px <= 416 && py >= 342) continue;
         if (px >= 270 && px <= 344 && py >= 120 && py <= 180) continue;
         if (px >= 198 && px <= 252 && py >= 126 && py <= 164) continue;
@@ -483,7 +468,7 @@ export class VegetationSystem {
 
   public setMode(mode: GameMode): void {
     // 黑夜模式关闭高开销镂空树冠阴影投射（树干仍投射阴影），大幅提升黑夜手电筒帧率
-    this.canopyMesh.castShadow = mode === 'day';
+    for (const canopy of this.canopies) canopy.castShadow = mode === 'day';
   }
 
   /** 更新风和踩踏状态，并返回本帧是否准备了一块草坪。 */

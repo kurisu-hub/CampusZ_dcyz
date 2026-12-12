@@ -9,7 +9,7 @@ import {
   type ProceduralPBR,
 } from './ProceduralPBR';
 import type { GpuPBRGenerator } from './GpuPBRGenerator';
-import { TeachingHallFinishes } from './TeachingHallFinishes';
+import { restoreHallColor, TeachingHallFinishes } from './TeachingHallFinishes';
 
 const NON_COLLIDER_KEYWORDS = [
   'ground',
@@ -170,7 +170,7 @@ export class CampusBuilder {
   }
 
   private async loadCustomCampusModel(url: string): Promise<CampusBuildResult> {
-    const [gltf, corridor, finishes, streetLampModel, observatory] = await Promise.all([
+    const [gltf, corridor, finishes, streetLampModel, observatory, landscape] = await Promise.all([
       this.gltfLoader.loadAsync(url),
       this.gltfLoader.loadAsync('/models/teaching-hall-corridor.glb')
         .catch((err) => {
@@ -190,8 +190,13 @@ export class CampusBuilder {
         console.warn('[CampusBuilder] 天文台外部模型加载失败，沿用原科技楼。', err);
         return undefined;
       }),
+      this.gltfLoader.loadAsync('/models/campus-landscape.glb').catch((err) => {
+        console.warn('[CampusBuilder] 花园景观未加载，保留原亭。', err);
+        return undefined;
+      }),
     ]);
     this.hallFinishes = finishes;
+    this.pbr.sharedUniforms.reflection = finishes?.reflection;
     const campusGroup = new THREE.Group();
     campusGroup.name = 'CustomCampusRoot';
     campusGroup.add(gltf.scene);
@@ -234,12 +239,28 @@ export class CampusBuilder {
       this.installObservatory(observatory.scene, campusGroup, colliders, environmentMeshes);
     }
 
+    // 原亭是可穿行的装饰网格，新亭与园路边石也只加入环境，不增加整座亭子的盒状碰撞。
+    const pavilion = landscape?.scene.getObjectByName('Garden_Pavilion');
+    if (landscape && pavilion) {
+      campusGroup.add(landscape.scene);
+      landscape.scene.updateMatrixWorld(true);
+      landscape.scene.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        obj.castShadow = obj.receiveShadow = true;
+        environmentMeshes.push(obj);
+      });
+    }
+
     gltf.scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
 
       const lowerName = obj.name.toLowerCase();
       const parentName = obj.parent?.name.toLowerCase() ?? '';
       const combinedName = `${parentName} ${lowerName}`;
+      if (pavilion && combinedName.includes('no_collider_garden_pavilion')) {
+        obj.visible = false;
+        return;
+      }
 
       // 南门由独立模型及通道设施接管，跳过校园文件里的旧门体和旧碰撞。
       if (combinedName.includes('maingate_')) {
@@ -336,6 +357,10 @@ export class CampusBuilder {
         if (corridor) this.hallFinishes?.applyHall(obj);
         const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const mat of materials) {
+          if (corridor && mat instanceof THREE.MeshStandardMaterial) {
+            restoreHallColor(mat);
+            if (mat.name.includes('窗玻璃')) this.applyClassroomGlass(mat);
+          }
           if (mat instanceof THREE.MeshStandardMaterial && ['Hall_Occupied', 'Hall_Opal', 'Hall_Clock_face'].includes(mat.name)) {
             this.hallLights.add(mat);
           }
@@ -385,10 +410,36 @@ export class CampusBuilder {
         if (mat.name === 'Observatory_SampleGlazing') {
           this.applyObservatoryGlazing(mat);
         } else if (/Observatory_.*(Glass|Pane)/.test(mat.name)) {
-          mat.envMapIntensity = .7;
+          this.applyClassroomGlass(mat);
         }
       }
     });
+  }
+
+  /** 按楼层和开间改变窗后明暗，保留原窗框、玻璃颜色及天空反射。 */
+  private applyClassroomGlass(material: THREE.MeshStandardMaterial): void {
+    if (this.enhancedMaterials.has(material)) return;
+    this.enhancedMaterials.add(material);
+    material.roughness = 0.17;
+    material.metalness = 0.32;
+    material.emissive.setHex(0xffc47c);
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.uRain = this.pbr.sharedUniforms.uWetness;
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPane;')
+        .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>
+          vPane = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPane;\nuniform float uRain;')
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+          vec2 room = floor(vec2((vPane.x + 101.75) / 7.2, (vPane.y - 0.15) / 3.54));
+          float occupied = fract(sin(dot(room, vec2(12.97, 37.61))) * 4375.54);
+          float upper = fract((vPane.y - 0.15) / 3.54);
+          diffuseColor.rgb *= mix(0.48, 1.0, occupied) * (0.68 + 0.32 * upper);
+          totalEmissiveRadiance *= uRain * smoothstep(0.57, 0.72, occupied)
+            * (0.12 + 0.39 * upper) * vec3(1.0, 0.86 + 0.3 * occupied, 1.0);`);
+    };
+    material.customProgramCacheKey = () => 'classroom-glazing';
   }
 
   /** 正视能看见退进的暗底，斜视逐渐以原天空环境反射为主。 */
@@ -478,11 +529,11 @@ export class CampusBuilder {
       if (matName.includes('plaza')) {
         m.map = this.gpuPbr.pavers.map;
         m.normalMap = this.gpuPbr.pavers.normalMap;
-        m.normalScale = new THREE.Vector2(1.1, 1.1);
+        m.normalScale.setScalar(0.65);
         m.roughnessMap = this.gpuPbr.pavers.roughnessMap;
         m.color.setHex(0xffffff);
-        m.roughness = 0.84;
-        m.metalness = 0.04;
+        m.roughness = 0.95;
+        m.metalness = 0;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: true,
           groundAOStrength: 0.22,
@@ -491,15 +542,16 @@ export class CampusBuilder {
       } else if (matName.includes('road')) {
         m.map = this.gpuPbr.asphalt.map;
         m.normalMap = this.gpuPbr.asphalt.normalMap;
-        m.normalScale = new THREE.Vector2(1.05, 1.05);
+        m.normalScale.setScalar(0.45);
         m.roughnessMap = this.gpuPbr.asphalt.roughnessMap;
         m.color.setHex(0xffffff);
-        m.roughness = 0.88;
-        m.metalness = 0.03;
+        m.roughness = 0.95;
+        m.metalness = 0;
         injectWorldDetailShader(m, this.pbr.sharedUniforms, {
           enablePuddles: true,
+          asphalt: true,
           groundAOStrength: 0.18,
-          macroVariation: 0.16,
+          macroVariation: 0.26,
         });
       } else if (matName.includes('grassbase') || matName.includes('parklawn')) {
         m.map = this.pbr.grass.map;
@@ -638,8 +690,8 @@ export class CampusBuilder {
   }
 
   private pickTileMeters(combinedName: string): number {
-    if (combinedName.includes('plaza')) return 3.2;
-    if (combinedName.includes('road')) return 4.5;
+    if (combinedName.includes('plaza')) return 2.4;
+    if (combinedName.includes('road')) return 3.5;
     if (combinedName.includes('football')) return 14.0;
     if (combinedName.includes('grass') || combinedName.includes('park')) return 4.8;
     if (combinedName.includes('track')) return 3.2;

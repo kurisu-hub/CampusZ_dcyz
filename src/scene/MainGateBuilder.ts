@@ -217,13 +217,13 @@ function buildNoticeBoardTexture(anisotropy: number): THREE.CanvasTexture {
   ctx.fillStyle = '#ffe596';
   ctx.font = 'bold 58px "SimHei", "Microsoft YaHei", sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText('入 校 温 馨 提 示', canvas.width * 0.5, 108);
+  ctx.fillText('入 校 温 馨 提 示', canvas.width * 0.5, 108, 410);
 
   ctx.fillStyle = 'rgba(255, 229, 150, 0.45)';
   ctx.fillRect(54, 138, canvas.width - 108, 3);
 
   ctx.fillStyle = '#fff5db';
-  ctx.font = 'bold 34px "Microsoft YaHei", sans-serif';
+  ctx.font = 'bold 31px "Microsoft YaHei", sans-serif';
   const lines = [
     '一、师生请走东侧人脸识别通道',
     '二、外来访客请于门卫室登记',
@@ -231,7 +231,7 @@ function buildNoticeBoardTexture(anisotropy: number): THREE.CanvasTexture {
     '四、校门黄色网格线内严禁停车',
   ];
   lines.forEach((line, i) => {
-    ctx.fillText(line, canvas.width * 0.5, 225 + i * 86);
+    ctx.fillText(line, canvas.width * 0.5, 225 + i * 86, 438);
   });
 
   ctx.fillStyle = '#ffd97d';
@@ -893,7 +893,8 @@ export class MainGateBuilder {
     addBox('goldBrass', 1.02, 0.07, 0.11, nbX, y0 + 1.56, nbZ, 0.008, 1.0);
 
     const noticeTex = buildNoticeBoardTexture(pbr.anisotropy);
-    const noticeGeo = new THREE.PlaneGeometry(0.86, 1.04);
+    // 两根立柱内侧间距 0.72 米，金边和文字都放在开口内。
+    const noticeGeo = new THREE.PlaneGeometry(0.716, 1.04);
     const noticeMat = new THREE.MeshStandardMaterial({
       map: noticeTex,
       roughness: 0.45,
@@ -988,13 +989,14 @@ export class MainGateBuilder {
     const asphaltMat = new THREE.MeshStandardMaterial({
       map: gpuPbr.asphalt.map,
       normalMap: gpuPbr.asphalt.normalMap,
-      normalScale: new THREE.Vector2(1.0, 1.0),
+      normalScale: new THREE.Vector2(0.45, 0.45),
       roughnessMap: gpuPbr.asphalt.roughnessMap,
-      roughness: 0.88,
-      metalness: 0.03,
+      roughness: 0.95,
+      metalness: 0,
       vertexColors: true,
     });
     injectWorldDetailShader(asphaltMat, pbr.sharedUniforms, {
+      asphalt: true,
       enablePuddles: true,
       groundAOStrength: 0.14,
       macroVariation: 0.12,
@@ -1041,6 +1043,21 @@ export class MainGateBuilder {
       metalness: 0.1,
       vertexColors: true,
     });
+    // 只有地上的禁停线跟随沥青颗粒磨损，同材质的栏杆和安全岛保持原漆。
+    hazardYellowMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPaint;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          vPaint = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vPaint;')
+        .replace('#include <color_fragment>', `#include <color_fragment>
+          vec2 chipped = texture2D(normalMap, vPaint.xz * 0.34).rg;
+          float painted = 1.0 - smoothstep(0.035, 0.105, length(chipped - 0.5));
+          if (vPaint.y < 0.165 && vPaint.z > 100.0) {
+            diffuseColor.rgb = mix(vec3(0.107, 0.092, 0.078), diffuseColor.rgb, 0.18 + 0.73 * painted);
+          }`);
+    };
 
     const roadWhiteMat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(0xf2f4f7),
